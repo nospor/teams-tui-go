@@ -930,7 +930,6 @@ func main() {
 	model.lastMsgID = lastMsgIDs
 	model.lastMsgTime = lastMsgTimes
 	model.lastReadReactions = make(map[string]map[string]bool)
-	model.reactionsInitialized = make(map[string]bool)
 	model.notifiedReactions = make(map[string]map[string]bool)
 	for _, c := range chats {
 		model.lastReadReactions[c.ID] = make(map[string]bool)

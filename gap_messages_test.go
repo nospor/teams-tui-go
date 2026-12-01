@@ -277,3 +277,154 @@ func TestBurstNotifyClearsAfterPage(t *testing.T) {
 		t.Fatal("the page should consume the pending notification")
 	}
 }
+
+func testReaction(kind, user string, when time.Time) MessageReaction {
+	ts := when.Format(time.RFC3339Nano)
+	return MessageReaction{
+		ReactionType:    kind,
+		CreatedDateTime: &ts,
+		User:            &MessageFrom{User: &MessageUser{ID: strp(user)}},
+	}
+}
+
+func TestGapPageHidesReactionsOlderThanTheNewMessage(t *testing.T) {
+	app := NewApp()
+	app.AppStartTime = time.Now().Add(-5 * time.Hour)
+	app.SelectedIndex = -1
+	app.Chats = []Chat{{ID: "chat-1", ChatType: "oneOnOne", CachedDisplayName: strp("Ada")}}
+
+	newAt := time.Now()
+	prevAt := newAt.Add(-4 * time.Hour)
+	ancientAt := newAt.Add(-48 * time.Hour)
+	// After the previous message and after startup, but before this new message.
+	reactedAt := newAt.Add(-time.Hour)
+
+	m := NewModel(app, "client", "user")
+	m.focused = true
+	m.gapFetchInFlight["chat-1"] = true
+	m.pendingBurstNotify["chat-1"] = burstNotify{
+		PrevID:    "prev",
+		NotBefore: prevAt,
+		Preview:   burstMsg("new", "Bo", "hello", newAt),
+	}
+
+	oldLike := testReaction("like", "bo", ancientAt)
+	midHeart := testReaction("heart", "bo", reactedAt)
+	newLaugh := testReaction("laugh", "bo", newAt)
+	page := []Message{
+		burstMsg("old", "Bo", "earlier", ancientAt),
+		burstMsg("mid", "Bo", "later", prevAt),
+		burstMsg("new", "Bo", "hello", newAt),
+	}
+	page[0].Reactions = []MessageReaction{oldLike}
+	page[1].Reactions = []MessageReaction{midHeart}
+	page[2].Reactions = []MessageReaction{newLaugh}
+
+	updated, _ := m.Update(MsgGapMessagesLoaded{ChatID: "chat-1", Messages: page, OK: true})
+	got := updated.(Model)
+
+	if !got.lastReadReactions["chat-1"][getReactionKey("old", oldLike)] {
+		t.Fatal("reaction from before this burst should be marked read")
+	}
+	if !got.lastReadReactions["chat-1"][getReactionKey("mid", midHeart)] {
+		t.Fatal("reaction added during the quiet period should be marked read")
+	}
+	if got.lastReadReactions["chat-1"][getReactionKey("new", newLaugh)] {
+		t.Fatal("reaction on the new message should stay unread")
+	}
+	if emoji := got.getLatestUnreadReactionEmoji(got.app.Chats[0]); emoji != "😂" {
+		t.Fatalf("sidebar emoji = %q, want the new reaction only", emoji)
+	}
+}
+
+func TestGapPageKeepsReactionsAlreadyAnnounced(t *testing.T) {
+	app := NewApp()
+	app.AppStartTime = time.Now().Add(-5 * time.Hour)
+	app.SelectedIndex = -1
+	app.Chats = []Chat{{ID: "chat-1", ChatType: "oneOnOne", CachedDisplayName: strp("Ada")}}
+
+	newAt := time.Now()
+	reactedAt := newAt.Add(-time.Hour)
+	m := NewModel(app, "client", "user")
+	m.gapFetchInFlight["chat-1"] = true
+	m.pendingBurstNotify["chat-1"] = burstNotify{
+		PrevID:    "prev",
+		NotBefore: newAt.Add(-4 * time.Hour),
+		Preview:   burstMsg("new", "Bo", "hello", newAt),
+	}
+	heart := testReaction("heart", "bo", reactedAt)
+	m.notifiedReactions["chat-1"] = map[string]bool{getReactionKey("mid", heart): true}
+
+	page := []Message{burstMsg("mid", "Bo", "later", newAt.Add(-2*time.Hour))}
+	page[0].Reactions = []MessageReaction{heart}
+
+	updated, _ := m.Update(MsgGapMessagesLoaded{ChatID: "chat-1", Messages: page, OK: true})
+	got := updated.(Model)
+	if got.lastReadReactions["chat-1"][getReactionKey("mid", heart)] {
+		t.Fatal("a reaction the poll already announced should stay unread")
+	}
+	if emoji := got.getLatestUnreadReactionEmoji(got.app.Chats[0]); emoji != "❤️" {
+		t.Fatalf("sidebar emoji = %q, want the announced reaction", emoji)
+	}
+}
+
+func TestPollMarksUnseenPreStartReactionsRead(t *testing.T) {
+	app := NewApp()
+	app.AppStartTime = time.Now().Add(-5 * time.Hour)
+	app.SelectedIndex = -1
+	app.Chats = []Chat{{ID: "chat-1", ChatType: "oneOnOne", CachedDisplayName: strp("Ada")}}
+	m := NewModel(app, "client", "user")
+	m.latestChats = app.Chats
+	m.focused = true
+
+	first, _ := m.Update(MsgPollReactionsLoaded{Results: map[string][]Message{
+		"chat-1": {burstMsg("recent", "Bo", "hi", time.Now().Add(-time.Minute))},
+	}})
+	seen := first.(Model)
+
+	oldAt := app.AppStartTime.Add(-48 * time.Hour)
+	like := testReaction("like", "bo", oldAt)
+	page := []Message{burstMsg("old", "Bo", "earlier", oldAt)}
+	page[0].Reactions = []MessageReaction{like}
+
+	second, _ := seen.Update(MsgPollReactionsLoaded{Results: map[string][]Message{
+		"chat-1": page,
+	}})
+	got := second.(Model)
+	key := getReactionKey("old", like)
+	if !got.lastReadReactions["chat-1"][key] {
+		t.Fatal("a pre-start reaction first seen on a later poll should be marked read")
+	}
+	if got.notifiedReactions["chat-1"][key] {
+		t.Fatal("a pre-start reaction should not be announced")
+	}
+	if emoji := got.getLatestUnreadReactionEmoji(got.app.Chats[0]); emoji != "" {
+		t.Fatalf("sidebar emoji = %q, want none", emoji)
+	}
+}
+
+func TestPollKeepsReactionsCreatedAfterStartup(t *testing.T) {
+	app := NewApp()
+	app.AppStartTime = time.Now().Add(-5 * time.Hour)
+	app.SelectedIndex = -1
+	app.Chats = []Chat{{ID: "chat-1", ChatType: "oneOnOne", CachedDisplayName: strp("Ada")}}
+	m := NewModel(app, "client", "user")
+	m.latestChats = app.Chats
+	m.focused = false
+
+	when := time.Now().Add(-time.Minute)
+	like := testReaction("like", "bo", when)
+	page := []Message{burstMsg("m", "Bo", "hi", when.Add(-time.Hour))}
+	page[0].Reactions = []MessageReaction{like}
+
+	updated, _ := m.Update(MsgPollReactionsLoaded{Results: map[string][]Message{
+		"chat-1": page,
+	}})
+	got := updated.(Model)
+	if got.lastReadReactions["chat-1"][getReactionKey("m", like)] {
+		t.Fatal("a reaction created after startup should stay unread")
+	}
+	if emoji := got.getLatestUnreadReactionEmoji(got.app.Chats[0]); emoji != "👍" {
+		t.Fatalf("sidebar emoji = %q, want the new reaction", emoji)
+	}
+}

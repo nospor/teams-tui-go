@@ -297,9 +297,6 @@ type Model struct {
 	// Track last-read reaction keys per chat.
 	lastReadReactions map[string]map[string]bool
 
-	// Track whether reactions have been initialized/seen for each chat.
-	reactionsInitialized map[string]bool
-
 	// Track which reactions have already triggered a notification.
 	notifiedReactions map[string]map[string]bool
 
@@ -465,7 +462,6 @@ func NewModel(app *App, clientID, userID string) Model {
 		lastMsgTime:          make(map[string]time.Time),
 		lastReadMsgID:        make(map[string]string),
 		lastReadReactions:    make(map[string]map[string]bool),
-		reactionsInitialized: make(map[string]bool),
 		notifiedReactions:    make(map[string]map[string]bool),
 		gapFetchInFlight:     make(map[string]bool),
 		pendingBurstNotify:   make(map[string]burstNotify),
@@ -871,7 +867,6 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 
 		var newReactions []MessageReaction
-		isInit := !m.reactionsInitialized[msg.ChatID]
 
 		for _, msgObj := range msg.Messages {
 			var msgNewReactions []MessageReaction
@@ -879,7 +874,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 				if !m.lastReadReactions[msg.ChatID][rKey] {
 					for _, r := range msgObj.Reactions {
 						if getReactionKey(msgObj.ID, r) == rKey {
-							if isInit && m.isOldReaction(msgObj, r) {
+							if m.isOldReaction(msgObj, r) {
 								m.lastReadReactions[msg.ChatID][rKey] = true
 							} else {
 								if !m.notifiedReactions[msg.ChatID][rKey] {
@@ -898,7 +893,6 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			}
 		}
 
-		m.reactionsInitialized[msg.ChatID] = true
 		m = m.updateCachedMessages(msg.ChatID, msg.Messages)
 
 		if len(newReactions) > 0 {
@@ -923,7 +917,6 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 			}
 
 			var newReactions []MessageReaction
-			isInit := !m.reactionsInitialized[chatID]
 
 			for _, msgObj := range msgs {
 				var msgNewReactions []MessageReaction
@@ -931,7 +924,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 					if !m.lastReadReactions[chatID][rKey] {
 						for _, r := range msgObj.Reactions {
 							if getReactionKey(msgObj.ID, r) == rKey {
-								if isInit && m.isOldReaction(msgObj, r) {
+								if m.isOldReaction(msgObj, r) {
 									m.lastReadReactions[chatID][rKey] = true
 								} else {
 									if !m.notifiedReactions[chatID][rKey] {
@@ -950,7 +943,6 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 				}
 			}
 
-			m.reactionsInitialized[chatID] = true
 			m = m.updateCachedMessages(chatID, msgs)
 
 			if len(newReactions) > 0 {
@@ -966,6 +958,10 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		selected := m.app.GetSelectedChat()
 		viewing := m.channelSelectedIndex < 0 && selected != nil && selected.ID == msg.ChatID
 		if msg.OK && len(msg.Messages) > 0 {
+			// The page includes older messages. Record reactions that already
+			// existed before this new preview so they are not drawn as fresh
+			// activity once the page lands in HistoryMessages.
+			m = m.markReactionsReadBefore(msg.ChatID, msg.Messages, m.reactionReadCutoff(msg.ChatID))
 			m = m.updateCachedMessages(msg.ChatID, msg.Messages)
 			m.app.ChatMessagesLoadedOnce[msg.ChatID] = true
 			m.app.ChatCacheDirty[msg.ChatID] = false
@@ -1068,14 +1064,13 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 				if m.notifiedReactions[chat.ID] == nil {
 					m.notifiedReactions[chat.ID] = make(map[string]bool)
 				}
-				isInit := !m.reactionsInitialized[chat.ID]
 				for _, msgObj := range msg.Messages {
 					var msgNewReactions []MessageReaction
 					for _, rKey := range m.getReactionKeys(&msgObj) {
 						if !m.lastReadReactions[chat.ID][rKey] {
 							for _, r := range msgObj.Reactions {
 								if getReactionKey(msgObj.ID, r) == rKey {
-									if isInit && m.isOldReaction(msgObj, r) {
+									if m.isOldReaction(msgObj, r) {
 										m.lastReadReactions[chat.ID][rKey] = true
 									} else {
 										if !m.notifiedReactions[chat.ID][rKey] {
@@ -1096,7 +1091,6 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 						m.notifyReaction(*chat, &msgObj, msgNewReactions)
 					}
 				}
-				m.reactionsInitialized[chat.ID] = true
 			}
 
 			// Keep history cache in sync with new incoming messages
@@ -5988,17 +5982,93 @@ func (m Model) isOwnReaction(r MessageReaction) bool {
 	return false
 }
 
-// isOldReaction checks if the reaction was created before the app started.
-func (m Model) isOldReaction(msg Message, r MessageReaction) bool {
-	if r.CreatedDateTime != nil {
-		if t, err := time.Parse(time.RFC3339, *r.CreatedDateTime); err == nil {
-			return t.Before(m.app.AppStartTime)
+// reactionReadCutoff is the new preview time for a chat whose page is about
+// to be merged. Reactions strictly older than that already existed and are
+// not part of this burst. Without a pending preview, the app start time is
+// the cutoff.
+func (m Model) reactionReadCutoff(chatID string) time.Time {
+	if pending, ok := m.pendingBurstNotify[chatID]; ok {
+		if when, ok := reactionObservedTime(pending.Preview, MessageReaction{}); ok {
+			return when
+		}
+		if !pending.NotBefore.IsZero() {
+			return pending.NotBefore
 		}
 	}
-	if t, err := time.Parse(time.RFC3339Nano, msg.CreatedDateTime); err == nil {
-		return t.Before(m.app.AppStartTime)
+	if m.app != nil {
+		return m.app.AppStartTime
 	}
-	return true
+	return time.Time{}
+}
+
+// markReactionsReadBefore records reactions that already existed by cutoff
+// as seen. A key the poll already announced stays unread so a real new
+// reaction is not cleared when the recent page arrives.
+func (m Model) markReactionsReadBefore(chatID string, msgs []Message, cutoff time.Time) Model {
+	if chatID == "" || len(msgs) == 0 {
+		return m
+	}
+	if m.lastReadReactions[chatID] == nil {
+		m.lastReadReactions[chatID] = make(map[string]bool)
+	}
+	announced := m.notifiedReactions[chatID]
+	for i := range msgs {
+		msgObj := msgs[i]
+		for _, r := range msgObj.Reactions {
+			if m.isOwnReaction(r) {
+				continue
+			}
+			rKey := getReactionKey(msgObj.ID, r)
+			if m.lastReadReactions[chatID][rKey] || announced[rKey] {
+				continue
+			}
+			if m.reactionPredates(msgObj, r, cutoff) {
+				m.lastReadReactions[chatID][rKey] = true
+			}
+		}
+	}
+	return m
+}
+
+// reactionPredates reports whether a reaction already existed at cutoff.
+// A missing timestamp counts as pre-existing, matching isOldReaction.
+func (m Model) reactionPredates(msg Message, r MessageReaction, cutoff time.Time) bool {
+	when, ok := reactionObservedTime(msg, r)
+	if !ok {
+		return true
+	}
+	if m.app != nil && !m.app.AppStartTime.IsZero() && when.Before(m.app.AppStartTime) {
+		return true
+	}
+	if cutoff.IsZero() {
+		return false
+	}
+	return when.Before(cutoff)
+}
+
+// reactionObservedTime is the reaction timestamp, or the message time when
+// the reaction has none.
+func reactionObservedTime(msg Message, r MessageReaction) (time.Time, bool) {
+	if r.CreatedDateTime != nil && *r.CreatedDateTime != "" {
+		if t, err := time.Parse(time.RFC3339, *r.CreatedDateTime); err == nil {
+			return t, true
+		}
+	}
+	if msg.CreatedDateTime != "" {
+		if t, err := time.Parse(time.RFC3339Nano, msg.CreatedDateTime); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// isOldReaction checks if the reaction was created before the app started.
+func (m Model) isOldReaction(msg Message, r MessageReaction) bool {
+	when, ok := reactionObservedTime(msg, r)
+	if !ok || m.app == nil || m.app.AppStartTime.IsZero() {
+		return true
+	}
+	return when.Before(m.app.AppStartTime)
 }
 
 // getReactionKeys extracts unique reaction keys from a message, ignoring the current user's reactions.
