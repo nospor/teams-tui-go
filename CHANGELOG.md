@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.4.4] - 2026-12-01
+
+### Bug Fixes
+
+- *(chats)* **Keep old reactions off a newly unread chat** - ([64fe3ad](https://github.com/nospor/teams-tui-go/commit/64fe3ad559468c8df5e2867a6b81004487ccd0ec))
+
+
+- *(ui)* **Keep transcript ownership aligned with conversation selection** - ([1d6c115](https://github.com/nospor/teams-tui-go/commit/1d6c115d6d504632d0e153f0cb8b0db773b8f550))
+
+
+
+### Other
+
+- **Merge pull request #4 from guibor/codex/conversation-selection
+
+fix(ui): keep selected chat and transcript ownership consistent** - ([f81a6e0](https://github.com/nospor/teams-tui-go/commit/f81a6e07973c9fb6a5adfaf03de1cf8497a03155))
+
+
+
+### Miscellaneous Tasks
+
+- **Update CHANGELOG.md for v1.4.3 [skip ci]** - ([6fe9472](https://github.com/nospor/teams-tui-go/commit/6fe9472a58422e8113b76e5aff50be171cf48ee0))
+
+
+
 ## [1.4.3] - 2026-11-03
 
 ### Features
