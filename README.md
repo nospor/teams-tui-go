@@ -18,6 +18,7 @@ Authenticates via **OAuth2 Device Code Flow** (no browser redirect needed), fetc
 - ✏️ Message Management — send, edit, and delete messages (includes multi-line support)
 - **✍️ Markdown Formatting** — compose messages with `**bold**`, `*italic*`, ~~`~~strike~~`~~, `` `code` ``, fenced code blocks, and bullet/ordered lists; formatting is sent as rich HTML to all Teams clients and rendered with ANSI styles in the TUI
 - 📋 **Clipboard Image Pasting** — paste images from your system clipboard directly into the compose text field using **Ctrl+V** (automatically base64 encoded and sent as inline HTML attachments)
+- 🎞️ **GIPHY** — with `giphy_api_key` set, press **Ctrl+B** while composing to search GIFs and insert one as an inline image. Teams clients play it in the message bubble.
 - 🗣️ **@Mentions & Autocomplete** — mention users in your messages. Typing `@` displays a dropdown list of chat/channel members. Navigate with Up/Down/Tab/Shift+Tab and press Enter to autocomplete the name. Mentions are sent as native Microsoft Teams mentions.
 - 🔔 Notification modes: None / Console (BEL + visual bell) / System (desktop) / Both
 - 🔄 Smart Background Polling & Sleep Mode — active chat messages poll every 3 s and chat list updates every 15 s. Polling auto-pauses when the terminal window is unfocused (blurred) or when you manually enter sleep mode via the `Esc` key. `Enter` opens the first unread chat, or the conversation that was open when you went to sleep if nothing is unread.
@@ -280,7 +281,8 @@ Each feature is disabled by default and requires an additional Graph API permiss
   "user_profile_enabled": true,
   "user_profile_extended": false,
   "teams_channels_enabled": false,
-  "channel_mentions_enabled": false
+  "channel_mentions_enabled": false,
+  "giphy_api_key": ""
 }
 ```
 
@@ -295,8 +297,9 @@ Each feature is disabled by default and requires an additional Graph API permiss
 | `user_profile_extended` | `false` | `User.Read.All` *(admin consent)* | Adds job title, department, office to the profile popup (requires `user_profile_enabled: true`) |
 | `teams_channels_enabled` | `false` | `Team.ReadBasic.All` + `Channel.ReadBasic.All` + `ChannelMessage.Read.All` *(admin consent)* + `ChannelMessage.Send` + `ChannelMessage.ReadWrite` | Teams channels appear in the sidebar below chats; navigate with `j`/`k`. Supports background polling, activity sorting, unread dots, and hidden channels (`h` key). |
 | `channel_mentions_enabled` | `false` | `TeamMember.Read.All` | Enables autocomplete suggestion dropdown list of team members in Teams channels when typing `@` mentions. |
+| `giphy_api_key` | `""` | — | When set, **Ctrl+B** in compose searches Giphy (rating `pg-13`) and sends the GIF as a Giphy image Teams plays. Prefer `GIPHY_API_KEY` in `~/.config/teams-tui-go/.env`. No Graph permission. |
 
-See [AZURE_SETUP.md](AZURE_SETUP.md) for full permission setup instructions.
+See [AZURE_SETUP.md](AZURE_SETUP.md) for full permission setup instructions. `giphy_api_key` is not a Graph scope; keep the cached token when you set only that.
 
 ---
 
@@ -372,6 +375,20 @@ When in compose mode (`i`), you can paste images (PNG/JPEG) directly from your s
 
 > [!NOTE]
 > On Linux, `Ctrl+Shift+V` is intercepted by most terminal emulators to perform text-only paste. To paste clipboard images, make sure to use **`Ctrl+V`** instead, which is passed directly to the TUI.
+
+### GIPHY
+
+Put the Giphy **API** key (not an SDK key) in `~/.config/teams-tui-go/.env`, next to `config.json`:
+
+```bash
+GIPHY_API_KEY=your-key
+```
+
+Leave `giphy_api_key` empty in `config.json`. That file can be committed; the `.env` file holds the key. A `GIPHY_API_KEY` already in the environment, including the project `.env`, is used when the config-folder file has none. `giphy_api_key` in `config.json` is the last fallback. Restart after changing it. Create a key at [developers.giphy.com](https://developers.giphy.com). A beta key allows about 100 searches an hour. The key is read once at startup.
+
+In compose mode (`i`), press **Ctrl+B**. Type a search, press **Enter**, move with `j`/`k`, and press **Enter** again. The message embeds the GIF the way Teams does. The image address is a `200.gif` or `giphy.gif` file, which is the shape the browser client turns into a still and a video when the play button is pressed. A downsized Giphy file has neither, so it stays a frozen picture. The bytes are not uploaded. The popup says **Powered by GIPHY**. With `file_preview_in_terminal` enabled, the selected GIF's still frame is shown on the right while you move through the results. Results use the `pg-13` rating. GIFs larger than 4MB are skipped.
+
+Without a key, **Ctrl+B** only asks you to set `GIPHY_API_KEY`.
 
 ### File Browsing & Uploading
 
@@ -461,6 +478,21 @@ Only these keys are commands. Everything else is typed into the message.
 | `editor` | `ctrl+g` | External editor |
 | `attach` | `ctrl+f` | Attach a file |
 | `paste_image` | `ctrl+v`, `ctrl+shift+v` | Paste a clipboard image |
+| `gif` | `ctrl+b` | Search Giphy and insert a GIF (`GIPHY_API_KEY`) |
+
+### giphy_input / giphy_results
+
+Opened with `compose.gif` (`ctrl+b`) while composing, when `GIPHY_API_KEY` is set. Enter searches; the result list uses the keys below. The footer includes “Powered by GIPHY”.
+
+| Mode | Action | Default keys | What it does |
+| --- | --- | --- | --- |
+| `giphy_input` | `cancel` | `esc` | Close the popup |
+| `giphy_input` | `submit` | `enter` | Search |
+| `giphy_results` | `next` | `j`, `down` | Next GIF |
+| `giphy_results` | `prev` | `k`, `up` | Previous GIF |
+| `giphy_results` | `select` | `enter` | Download and insert the GIF |
+| `giphy_results` | `edit_query` | `/` | Return to the search field |
+| `giphy_results` | `close` | `esc`, `q` | Close the popup |
 
 ### mention
 

@@ -73,6 +73,9 @@ func TestInitConfig(t *testing.T) {
 	if cfg.ExternalEditor == nil || *cfg.ExternalEditor != "" {
 		t.Errorf("expected external editor to be empty string default, got %v", cfg.ExternalEditor)
 	}
+	if cfg.GiphyAPIKey == nil || *cfg.GiphyAPIKey != "" {
+		t.Errorf("expected giphy api key to be empty string default, got %v", cfg.GiphyAPIKey)
+	}
 	if cfg.BrowserCommand == nil || *cfg.BrowserCommand != "xdg-open" {
 		t.Errorf("expected browser command 'xdg-open', got %v", cfg.BrowserCommand)
 	}
@@ -145,6 +148,9 @@ func TestInitConfig(t *testing.T) {
 	}
 	if updatedCfg.ExternalEditor == nil || *updatedCfg.ExternalEditor != "" {
 		t.Errorf("expected default external editor to be empty string, got %v", updatedCfg.ExternalEditor)
+	}
+	if updatedCfg.GiphyAPIKey == nil || *updatedCfg.GiphyAPIKey != "" {
+		t.Errorf("expected default giphy api key to be empty string, got %v", updatedCfg.GiphyAPIKey)
 	}
 	if updatedCfg.BrowserCommand == nil || *updatedCfg.BrowserCommand != "xdg-open" {
 		t.Errorf("expected default browser command 'xdg-open', got %v", updatedCfg.BrowserCommand)
@@ -552,5 +558,37 @@ func TestResolveURLCommands(t *testing.T) {
 	}
 	if r := ResolveGithubCommand(); r != "github-tui" {
 		t.Errorf("expected ResolveGithubCommand to resolve to 'github-tui', got %q", r)
+	}
+}
+
+func TestResolveGiphyAPIKeyReadsConfigDirEnv(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", tmpDir)
+	t.Setenv("GIPHY_API_KEY", "from-environment")
+
+	dir, err := GetAppDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"giphy_api_key":"from-config"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("GIPHY_API_KEY=from-dotenv\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveGiphyAPIKey(); got != "from-dotenv" {
+		t.Fatalf("config-dir .env = %q", got)
+	}
+
+	if err := os.Remove(filepath.Join(dir, ".env")); err != nil {
+		t.Fatal(err)
+	}
+	if got := ResolveGiphyAPIKey(); got != "from-environment" {
+		t.Fatalf("environment = %q", got)
+	}
+
+	t.Setenv("GIPHY_API_KEY", "")
+	if got := ResolveGiphyAPIKey(); got != "from-config" {
+		t.Fatalf("config.json = %q", got)
 	}
 }

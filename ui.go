@@ -376,6 +376,9 @@ type Model struct {
 	filepicker  filepicker.Model
 	zoxideInput textinput.Model
 
+	// Giphy search field inside the compose GIF popup.
+	giphyInput textinput.Model
+
 	lastWrittenMessages  int
 	lastWrittenReactions int
 
@@ -451,6 +454,11 @@ func NewModel(app *App, clientID, userID string) Model {
 	zi.CharLimit = 200
 	zi.Width = 40
 
+	gi := textinput.New()
+	gi.Placeholder = "Search GIFs..."
+	gi.CharLimit = giphyQueryMax
+	gi.Width = 40
+
 	m := Model{
 		app:                  app,
 		clientID:             clientID,
@@ -477,6 +485,7 @@ func NewModel(app *App, clientID, userID string) Model {
 		channelSelectedIndex: -1,
 		filepicker:           fp,
 		zoxideInput:          zi,
+		giphyInput:           gi,
 		lastWrittenMessages:  -1,
 		lastWrittenReactions: -1,
 		viewCache:            &viewCache{dirty: true},
@@ -1732,6 +1741,41 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		m.app.SkipTextareaUpdate = true
 		return m, nil
 
+	case MsgGiphySearch:
+		if !m.app.GiphyPopupMode || msg.Request != m.app.GiphyRequest {
+			return m, nil
+		}
+		m.app.GiphyLoading = false
+		if msg.Err != nil {
+			m.app.GiphyError = msg.Err.Error()
+			m.app.GiphyResults = nil
+			return m, nil
+		}
+		m.app.GiphyResults = msg.Results
+		m.app.GiphySelectedIndex = 0
+		m.app.GiphyScrollOffset = 0
+		if len(msg.Results) == 0 {
+			m.app.GiphyError = "No GIFs found"
+			return m, nil
+		}
+		var preview tea.Cmd
+		m, preview = m.loadGiphyPreview()
+		return m, preview
+
+	case MsgGiphyPreview:
+		if !m.app.GiphyPopupMode || msg.Request != m.app.GiphyPreviewRequest {
+			return m, nil
+		}
+		m.app.GiphyPreviewLoading = false
+		if msg.Err != nil {
+			m.app.GiphyPreviewError = "No preview"
+			m.app.GiphyPreviewPath = ""
+			return m, nil
+		}
+		m.app.GiphyPreviewPath = msg.Path
+		m.app.GiphyPreviewError = ""
+		return m, nil
+
 	// ── Keyboard input ────────────────────────────────────────────────────
 	case tea.KeyMsg:
 		m = m.markRead()
@@ -1743,7 +1787,7 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 	}
 
 	// Update textarea if in input mode.
-	if m.app.InputMode && wasInputMode && !m.app.FilePickerPopupMode {
+	if m.app.InputMode && wasInputMode && !m.app.FilePickerPopupMode && !m.app.GiphyPopupMode {
 		if m.app.SkipTextareaUpdate {
 			m.app.SkipTextareaUpdate = false
 		} else {
@@ -1810,6 +1854,18 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 	}
 
+	if m.app.GiphyPopupMode && m.app.GiphyInputMode {
+		if m.app.SkipGiphyInputUpdate {
+			m.app.SkipGiphyInputUpdate = false
+		} else {
+			var cmd tea.Cmd
+			m.giphyInput, cmd = m.giphyInput.Update(msg)
+			if cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+		}
+	}
+
 	// Update filepicker if in filepicker mode (for non-keyboard messages like directory read results)
 	if m.app.FilePickerPopupMode {
 		if _, ok := msg.(tea.KeyMsg); !ok {
@@ -1831,6 +1887,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	}
 	if m.app.FilePickerPopupMode {
 		return m.handleFilePickerKey(msg)
+	}
+	if m.app.GiphyPopupMode {
+		return m.handleGiphyKey(msg)
 	}
 	if m.app.HelpPopupMode {
 		return m.handleHelpPopupKey(msg)
@@ -2330,18 +2389,14 @@ func (m Model) handleInputModeKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case pressed(msg, k.Gif):
+		return m.openGiphyPopup()
+
 	case pressed(msg, k.PasteImage):
 		imgBytes, contentType, err := GetClipboardImage()
 		if err == nil && len(imgBytes) > 0 {
-			m.app.ComposedImages = append(m.app.ComposedImages, PastedImage{
-				Bytes:       imgBytes,
-				ContentType: contentType,
-			})
-			placeholder := fmt.Sprintf("[Image %d]", len(m.app.EditingInlineImageURLs)+len(m.app.ComposedImages))
-			m.textarea.InsertString(placeholder)
-			m.app.InputBuffer = m.textarea.Value()
+			m = m.insertComposedImage(imgBytes, contentType)
 			m.app.SetStatus("Image pasted from clipboard", 3*time.Second)
-			m.app.SkipTextareaUpdate = true
 			return m, nil
 		}
 
@@ -3141,6 +3196,10 @@ func (m Model) renderView() string {
 	if m.app.UrlSelectionMode {
 		modal := m.renderUrlSelection(m.width, m.height)
 		result = lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal)
+	} else if m.app.GiphyPopupMode {
+		popupW, popupH := giphyPopupSize(m.width, m.height)
+		modal := m.renderGiphyPopup(popupW, popupH)
+		result = lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, modal)
 	} else if m.app.FilePickerPopupMode {
 		popupW := m.width * 85 / 100
 		popupH := m.height * 80 / 100
@@ -3368,6 +3427,21 @@ func (m Model) renderView() string {
 				}
 			}
 		}
+	} else if m.app.GiphyPopupMode && m.app.Features.FilePreviewInTerminal && m.app.GiphyPreviewPath != "" {
+		if st, err := os.Stat(m.app.GiphyPreviewPath); err == nil && st.Size() > 0 {
+			popupW, popupH := giphyPopupSize(m.width, m.height)
+			if ix, iy, iw, ih, ok := giphyPreviewImageBox(popupW, popupH); ok {
+				originX := (m.width - (popupW + 2)) / 2
+				originY := (m.height - (popupH + 2)) / 2
+				if originX < 0 {
+					originX = 0
+				}
+				if originY < 0 {
+					originY = 0
+				}
+				kittySeq = "\x1b_Ga=d,d=a\x1b\\" + kittyImageSequence(m.app.GiphyPreviewPath, originX+ix, originY+iy, iw, ih)
+			}
+		}
 	}
 
 	return result + kittySeq
@@ -3551,6 +3625,9 @@ func (m Model) renderRightPanel(w, h int) string {
 		)
 		if m.app.Features.FileUpload {
 			hintText += fmt.Sprintf(", %s: attach file", FormatKeys(ck.Attach, "/"))
+		}
+		if strings.TrimSpace(m.app.GiphyAPIKey) != "" {
+			hintText += fmt.Sprintf(", %s: GIF", FormatKeys(ck.Gif, "/"))
 		}
 		hintText += fmt.Sprintf(", %s: open external editor)", FormatKeys(ck.Editor, "/"))
 	}
@@ -6677,6 +6754,8 @@ func (m Model) getHelpContentLines() []string {
 	react := m.app.Keys.Reaction
 	del := m.app.Keys.DeleteConfirm
 	fp := m.app.Keys.FilePicker
+	giphyIn := m.app.Keys.GiphyInput
+	giphyRes := m.app.Keys.GiphyResults
 	actions := m.app.Keys.ChatActions
 	art := m.app.Keys.Artifacts
 	bookmarks := m.app.Keys.Bookmarks
@@ -6761,6 +6840,7 @@ func (m Model) getHelpContentLines() []string {
 			{hk(mention.Confirm), "Select suggestion (when open)"},
 			{hk(compose.Send), "Send message"},
 			{hk(compose.PasteImage), "Paste image from clipboard"},
+			{hk(compose.Gif), "Search GIPHY and insert a GIF (GIPHY_API_KEY in the config .env)"},
 			{hk(compose.Attach), "Browse and attach file (feature: file_upload_enabled)"},
 			{hk(compose.Editor), "Compose/edit in external editor (e.g. vim)"},
 			{hk(compose.Cancel), "Cancel composing"},
@@ -6788,6 +6868,15 @@ func (m Model) getHelpContentLines() []string {
 			{hk(fp.Hidden), "Toggle hidden files"},
 			{hk(fp.Zoxide), "Jump to a zoxide directory"},
 			{hk(fp.Close), "Cancel"},
+		}},
+		{"GIPHY (" + hk(compose.Gif) + " in compose)", [][2]string{
+			{hk(giphyIn.Submit), "Search"},
+			{hk(giphyRes.Next) + " / " + hk(giphyRes.Prev), "Move through results"},
+			{hk(giphyRes.Select), "Insert the GIF for Teams to play"},
+			{"preview", "Selected GIF still, on the right (file_preview_in_terminal)"},
+			{hk(giphyRes.EditQuery), "Edit the search"},
+			{hk(giphyIn.Cancel) + " / " + hk(giphyRes.Close), "Close"},
+			{"pg-13", "Result rating. The popup footer says Powered by GIPHY."},
 		}},
 		{"Chat Actions (" + hk(n.Actions) + ")", [][2]string{
 			{hk(actions.Next) + " / " + hk(actions.Prev), "Move between actions"},
@@ -6838,6 +6927,12 @@ func (m Model) getHelpContentLines() []string {
 		}
 		return dimStyle.Render("✗ disabled")
 	}
+	giphyKeyState := func(set bool) string {
+		if set {
+			return lipgloss.NewStyle().Foreground(colGreen).Render("✓ set")
+		}
+		return dimStyle.Render("✗ not set")
+	}
 	contentLines = append(contentLines,
 		fmt.Sprintf("  file_preview_enabled      %s", featureState(m.app.Features.FilePreview)),
 		fmt.Sprintf("  file_preview_in_terminal  %s", featureState(m.app.Features.FilePreviewInTerminal)),
@@ -6845,6 +6940,7 @@ func (m Model) getHelpContentLines() []string {
 		fmt.Sprintf("  presence_enabled          %s", featureState(m.app.Features.Presence)),
 		fmt.Sprintf("  user_profile_enabled      %s", featureState(m.app.Features.UserProfile)),
 		fmt.Sprintf("  teams_channels_enabled    %s", featureState(m.app.Features.TeamsChannels)),
+		fmt.Sprintf("  giphy_api_key             %s", giphyKeyState(strings.TrimSpace(m.app.GiphyAPIKey) != "")),
 	)
 	contentLines = append(contentLines, "")
 

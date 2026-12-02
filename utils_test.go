@@ -889,10 +889,13 @@ func TestFormatMessageBodyWithImagesAndFilesInlineFiles(t *testing.T) {
 		{ID: "id-2", Name: strPtr("b.docx"), ContentURL: strPtr(url)},
 	}
 
-	body, _, _, payload := formatMessageBodyWithImagesAndFiles(
+	body, _, _, payload, err := formatMessageBodyWithImagesAndFiles(
 		"start [File: a.docx] middle [File: b.docx] end",
 		nil, nil, attachments, nil, false,
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	html := body["content"].(string)
 	if strings.Contains(html, "[File:") {
@@ -943,7 +946,10 @@ func TestFormatMessageBodyWithImagesAndFilesUnreferencedAppended(t *testing.T) {
 		{ID: "id-orphan", Name: strPtr("unused.docx"), ContentURL: strPtr(url)},
 	}
 
-	body, _, _, _ := formatMessageBodyWithImagesAndFiles("hello", nil, nil, attachments, nil, false)
+	body, _, _, _, err := formatMessageBodyWithImagesAndFiles("hello", nil, nil, attachments, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	html := body["content"].(string)
 	if !strings.Contains(html, `<attachment id="id-orphan"></attachment>`) {
 		t.Fatalf("expected unreferenced file appended at end, got %q", html)
@@ -955,10 +961,13 @@ func TestFormatMessageBodyWithImagesAndFilesPastedImage(t *testing.T) {
 		{Bytes: []byte("fake-png"), ContentType: "image/png"},
 	}
 
-	body, _, hosted, _ := formatMessageBodyWithImagesAndFiles(
+	body, _, hosted, _, err := formatMessageBodyWithImagesAndFiles(
 		"test [Image 1]",
 		nil, images, nil, nil, false,
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	html := body["content"].(string)
 	if strings.Contains(html, "[Image 1]") {
@@ -983,10 +992,13 @@ func TestFormatMessageBodyForUpdatePreservesFilesAndImages(t *testing.T) {
 	}
 	existingImg := "https://graph.microsoft.com/v1.0/chats/123/messages/456/hostedContents/abc/$value"
 
-	body, _, hosted, payload := formatMessageBodyWithImagesAndFiles(
+	body, _, hosted, payload, err := formatMessageBodyWithImagesAndFiles(
 		"sorki [File: report.docx] za spam [Image 1]",
 		nil, nil, attachments, []string{existingImg}, true,
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	html := body["content"].(string)
 	if strings.Contains(html, "[File:") {
@@ -1013,10 +1025,13 @@ func TestFormatMessageBodyForUpdateDropsRemovedFiles(t *testing.T) {
 		{ID: "id-1", Name: strPtr("report.docx"), ContentURL: strPtr(url)},
 	}
 
-	_, _, _, payload := formatMessageBodyWithImagesAndFiles(
+	_, _, _, payload, err := formatMessageBodyWithImagesAndFiles(
 		"text only, file removed",
 		nil, nil, attachments, nil, true,
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(payload) != 0 {
 		t.Fatalf("expected removed file to be omitted on update, got %d attachments", len(payload))
 	}

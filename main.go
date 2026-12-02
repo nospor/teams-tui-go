@@ -864,6 +864,7 @@ func main() {
 	app.DefaultSnoozeMinutes = ResolveDefaultSnoozeMinutes()
 	app.WorkdayStart = ResolveWorkdayStart()
 	app.WorkdayEnd = ResolveWorkdayEnd()
+	app.GiphyAPIKey = ResolveGiphyAPIKey()
 	if cfg := LoadConfig(); cfg != nil {
 		if cfg.NotificationMode != nil {
 			app.NotificationMode = *cfg.NotificationMode

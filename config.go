@@ -233,6 +233,8 @@ type Config struct {
 	DefaultSnoozeMinutes   *int    `json:"default_snooze_minutes,omitempty"`
 	WorkdayStart           *string `json:"workday_start,omitempty"`
 	WorkdayEnd             *string `json:"workday_end,omitempty"`
+	// GiphyAPIKey enables the compose GIF picker. Empty leaves the shortcut inactive.
+	GiphyAPIKey *string `json:"giphy_api_key,omitempty"`
 
 	// Keybindings overrides default keys. Omitted actions keep their defaults.
 	// See README for the action ids. Not written by InitConfig.
@@ -441,6 +443,11 @@ func InitConfig() {
 		cfg.WorkdayEnd = &v
 		modified = true
 	}
+	if cfg.GiphyAPIKey == nil {
+		v := ""
+		cfg.GiphyAPIKey = &v
+		modified = true
+	}
 
 	if !exists || modified {
 		_ = SaveConfig(&cfg)
@@ -590,6 +597,41 @@ func ResolveFeatureChannelMentions() bool {
 func ResolveFeatureSqlite() bool {
 	cfg := LoadConfig()
 	return cfg != nil && cfg.SqliteEnabled != nil && *cfg.SqliteEnabled
+}
+
+// ResolveGiphyAPIKey returns the Giphy API key with surrounding space removed.
+// An empty string means the compose GIF picker stays off.
+// Precedence:
+//  1. GIPHY_API_KEY in ~/.config/teams-tui-go/.env (same folder as config.json)
+//  2. GIPHY_API_KEY in the environment, including the project .env
+//  3. config.json → giphy_api_key
+func ResolveGiphyAPIKey() string {
+	if key := giphyKeyFromConfigEnv(); key != "" {
+		return key
+	}
+	_ = godotenv.Load()
+	if key := strings.TrimSpace(os.Getenv("GIPHY_API_KEY")); key != "" {
+		return key
+	}
+	cfg := LoadConfig()
+	if cfg == nil || cfg.GiphyAPIKey == nil {
+		return ""
+	}
+	return strings.TrimSpace(*cfg.GiphyAPIKey)
+}
+
+// giphyKeyFromConfigEnv reads GIPHY_API_KEY from the .env next to config.json.
+// The file is not written into the process environment.
+func giphyKeyFromConfigEnv() string {
+	dir, err := GetAppDir()
+	if err != nil {
+		return ""
+	}
+	vals, err := godotenv.Read(filepath.Join(dir, ".env"))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(vals["GIPHY_API_KEY"])
 }
 
 // BuildScopes constructs the OAuth2 scope string from config feature flags.

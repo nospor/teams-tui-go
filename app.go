@@ -186,6 +186,7 @@ type App struct {
 	ChannelReplyToID      string // root message ID when replying to a channel thread ("" = new root post)
 	ChannelMsgRefreshMin  int
 	ExternalEditor        string // command/path for the external editor
+	GiphyAPIKey           string // empty disables the compose GIF picker
 	BrowserCommand        string // command to open URLs
 	ImageViewer           string // command to open images (empty = use default file opener)
 	YoutrackCommand       string // command to open YouTrack URLs
@@ -237,6 +238,26 @@ type App struct {
 	FilePickerZoxideSelectedIndex int
 	FilePickerZoxidePaths         []string
 	FilePickerZoxideError         string
+
+	// ── Giphy picker (compose). Active only when GiphyAPIKey is set. ──
+	GiphyPopupMode     bool
+	GiphyInputMode     bool
+	GiphyQuery         string
+	GiphyResults       []GiphyGIF
+	GiphySelectedIndex int
+	GiphyScrollOffset  int
+	GiphyLoading       bool
+	GiphyDownloading   bool
+	GiphyError         string
+	GiphyRequest       int
+	// Preview of the selected result. Path is a cached still frame.
+	GiphyPreviewURL     string
+	GiphyPreviewPath    string
+	GiphyPreviewError   string
+	GiphyPreviewLoading bool
+	GiphyPreviewRequest int
+	// SkipGiphyInputUpdate drops the key that opened or refocused the search field.
+	SkipGiphyInputUpdate bool
 
 	// ── Composed images (pasted from clipboard) ──────────────────────────
 	ComposedImages     []PastedImage

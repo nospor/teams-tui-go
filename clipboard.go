@@ -14,6 +14,11 @@ import (
 type PastedImage struct {
 	Bytes       []byte
 	ContentType string // e.g. "image/png", "image/jpeg"
+	// RemoteURL is a public GIF Teams should play in place, instead of uploading bytes.
+	RemoteURL    string
+	RemoteWidth  int
+	RemoteHeight int
+	RemoteAlt    string
 }
 
 // GetClipboardImage tries to read an image from the clipboard.

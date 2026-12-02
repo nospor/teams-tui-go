@@ -34,6 +34,8 @@ type KeyMap struct {
 	Artifacts         ArtifactsKeys
 	Bookmarks         BookmarksKeys
 	Snooze            SnoozeKeys
+	GiphyInput        GiphyInputKeys
+	GiphyResults      GiphyResultsKeys
 }
 
 type NormalKeys struct {
@@ -44,7 +46,15 @@ type NormalKeys struct {
 }
 
 type ComposeKeys struct {
-	Cancel, Send, Newline, Editor, Attach, PasteImage key.Binding
+	Cancel, Send, Newline, Editor, Attach, PasteImage, Gif key.Binding
+}
+
+type GiphyInputKeys struct {
+	Cancel, Submit key.Binding
+}
+
+type GiphyResultsKeys struct {
+	Close, Next, Prev, Select, EditQuery key.Binding
 }
 
 type MentionKeys struct {
@@ -169,6 +179,7 @@ func DefaultKeyMap() KeyMap {
 			Editor:     bind("ctrl+g"),
 			Attach:     bind("ctrl+f"),
 			PasteImage: bind("ctrl+v", "ctrl+shift+v", "ctrl+V"),
+			Gif:        bind("ctrl+b"),
 		},
 		Mention: MentionKeys{
 			Cancel:  bind("esc"),
@@ -319,6 +330,17 @@ func DefaultKeyMap() KeyMap {
 			NextWeek:   bind("w"),
 			Unsnooze:   bind("u"),
 		},
+		GiphyInput: GiphyInputKeys{
+			Cancel: bind("esc"),
+			Submit: bind("enter"),
+		},
+		GiphyResults: GiphyResultsKeys{
+			Close:     bind("esc", "q"),
+			Next:      bind("j", "down"),
+			Prev:      bind("k", "up"),
+			Select:    bind("enter"),
+			EditQuery: bind("/"),
+		},
 	}
 }
 
@@ -388,6 +410,7 @@ func (k *KeyMap) slots(mode string) []keySlot {
 			{"editor", "", &c.Editor},
 			{"attach", "", &c.Attach},
 			{"paste_image", "", &c.PasteImage},
+			{"gif", "", &c.Gif},
 		}
 	case "mention":
 		c := &k.Mention
@@ -574,6 +597,21 @@ func (k *KeyMap) slots(mode string) []keySlot {
 			{"next_week", "", &c.NextWeek},
 			{"unsnooze", "", &c.Unsnooze},
 		}
+	case "giphy_input":
+		c := &k.GiphyInput
+		return []keySlot{
+			{"cancel", sharedCancel, &c.Cancel},
+			{"submit", sharedConfirm, &c.Submit},
+		}
+	case "giphy_results":
+		c := &k.GiphyResults
+		return []keySlot{
+			{"close", sharedClose, &c.Close},
+			{"next", sharedNext, &c.Next},
+			{"prev", sharedPrev, &c.Prev},
+			{"select", sharedConfirm, &c.Select},
+			{"edit_query", "", &c.EditQuery},
+		}
 	default:
 		return nil
 	}
@@ -584,6 +622,7 @@ var modeNames = []string{
 	"delete_confirm", "url_list", "search_input", "search_results",
 	"chat_search_input", "chat_search_results", "help", "presence", "profile",
 	"filepicker", "chat_actions", "artifacts", "bookmarks", "snooze",
+	"giphy_input", "giphy_results",
 }
 
 var sharedNames = []string{
@@ -837,7 +876,7 @@ var keyLabels = map[string]string{
 	"shift+tab": "Shift+Tab", "shift+up": "Shift+↑", "shift+down": "Shift+↓",
 	"alt+enter": "Alt+Enter", "shift+enter": "Shift+Enter", "ctrl+enter": "Ctrl+Enter",
 	"ctrl+c": "Ctrl+C", "ctrl+g": "Ctrl+G", "ctrl+f": "Ctrl+F",
-	"ctrl+v": "Ctrl+V", "ctrl+shift+v": "Ctrl+Shift+V",
+	"ctrl+v": "Ctrl+V", "ctrl+shift+v": "Ctrl+Shift+V", "ctrl+b": "Ctrl+B",
 	"ctrl+n": "Ctrl+N", "ctrl+p": "Ctrl+P", "ctrl+s": "Ctrl+S", "ctrl+o": "Ctrl+O",
 }
 

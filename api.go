@@ -1250,7 +1250,7 @@ func inlineImageURLsFromMessage(msg Message) []string {
 // formatMessageBodyWithImagesAndFiles prepares the payload body and attachments for inline images and file references.
 // existingInlineImageURLs maps [Image N] placeholders (1-based) to original hosted-content URLs when editing a message.
 // When forUpdate is true, reference attachments not referenced in the body are omitted instead of appended at the end.
-func formatMessageBodyWithImagesAndFiles(content string, members []ChatMember, images []PastedImage, referenceAttachments []MessageAttachment, existingInlineImageURLs []string, forUpdate bool) (map[string]any, []map[string]any, []map[string]any, []map[string]any) {
+func formatMessageBodyWithImagesAndFiles(content string, members []ChatMember, images []PastedImage, referenceAttachments []MessageAttachment, existingInlineImageURLs []string, forUpdate bool) (map[string]any, []map[string]any, []map[string]any, []map[string]any, error) {
 	content = replaceEmoticons(content)
 	content, fileMarkers := markFilePlaceholders(content, referenceAttachments)
 
@@ -1287,18 +1287,29 @@ func formatMessageBodyWithImagesAndFiles(content string, members []ChatMember, i
 			return match
 		}
 		usedNewImages[newIdx-1] = true
+		if html, ok := giphyMessageHTML(images[newIdx-1]); ok {
+			return html
+		}
 		return fmt.Sprintf(`<img src="../hostedContents/%d/$value" />`, idx)
 	})
 
 	// Only include newly pasted images that are actually referenced in the HTML body.
+	// A Giphy GIF is an external img tag. Other GIFs become PNG because Graph rejects image/gif.
 	for i, img := range images {
 		if usedNewImages[i] {
+			if _, remote := giphyMessageHTML(img); remote {
+				continue
+			}
+			ready, err := graphHostedImage(img)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
 			hostedID := len(existingInlineImageURLs) + i + 1
-			b64Content := base64.StdEncoding.EncodeToString(img.Bytes)
+			b64Content := base64.StdEncoding.EncodeToString(ready.Bytes)
 			hostedContents = append(hostedContents, map[string]any{
 				"@microsoft.graph.temporaryId": fmt.Sprintf("%d", hostedID),
 				"contentBytes":                 b64Content,
-				"contentType":                  img.ContentType,
+				"contentType":                  ready.ContentType,
 			})
 		}
 	}
@@ -1333,14 +1344,16 @@ func formatMessageBodyWithImagesAndFiles(content string, members []ChatMember, i
 		"content":     htmlContent,
 	}
 
-	return bodyPayload, mentions, hostedContents, attachmentsPayload
+	return bodyPayload, mentions, hostedContents, attachmentsPayload, nil
 }
 
 // editContentToHTML converts edited markdown back to Teams HTML, preserving attachments and inline images.
 func editContentToHTML(content string, members []ChatMember, images []PastedImage, referenceAttachments []MessageAttachment, existingInlineImageURLs []string) string {
-	body, _, _, _ := formatMessageBodyWithImagesAndFiles(content, members, images, referenceAttachments, existingInlineImageURLs, true)
-	if html, ok := body["content"].(string); ok {
-		return html
+	body, _, _, _, err := formatMessageBodyWithImagesAndFiles(content, members, images, referenceAttachments, existingInlineImageURLs, true)
+	if err == nil {
+		if html, ok := body["content"].(string); ok {
+			return html
+		}
 	}
 	return markdownToHTML(content)
 }
@@ -1352,7 +1365,10 @@ func SendMessage(accessToken, chatID, content string, members []ChatMember, imag
 		return err
 	}
 
-	body, mentions, hostedContents, attachments := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, nil, false)
+	body, mentions, hostedContents, attachments, err := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, nil, false)
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"body": body,
 	}
@@ -1376,7 +1392,10 @@ func SendChannelMessage(accessToken, teamID, channelID, content string, members 
 		return err
 	}
 
-	body, mentions, hostedContents, attachments := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, nil, false)
+	body, mentions, hostedContents, attachments, err := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, nil, false)
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"body": body,
 	}
@@ -1401,7 +1420,10 @@ func SendChannelReply(accessToken, teamID, channelID, rootMsgID, content string,
 		return err
 	}
 
-	body, mentions, hostedContents, attachments := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, nil, false)
+	body, mentions, hostedContents, attachments, err := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, nil, false)
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"body": body,
 	}
@@ -1469,7 +1491,10 @@ func SendMessageWithReference(accessToken, chatID string, ref *Message, content 
 	// The body MUST be HTML and MUST contain <attachment id="..."></attachment> as a
 	// placeholder so Teams knows where to render the quote bubble.
 	marker := fmt.Sprintf(`<attachment id="%s"></attachment>`, ref.ID)
-	body, mentions, hostedContents, attachments := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, nil, false)
+	body, mentions, hostedContents, attachments, err := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, nil, false)
+	if err != nil {
+		return err
+	}
 	bodyHTML := marker + "\n" + body["content"].(string)
 
 	// Merge the message reference attachment with any file reference attachments
@@ -1522,7 +1547,10 @@ func UpdateMessage(accessToken, chatID, messageID, content string, members []Cha
 	}
 	refAttachments := append(existingRefAttachments, newRefAttachments...)
 
-	body, mentions, hostedContents, attachments := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, existingInlineImageURLs, true)
+	body, mentions, hostedContents, attachments, err := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, existingInlineImageURLs, true)
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"body": body,
 	}
@@ -1546,7 +1574,10 @@ func UpdateChannelMessage(accessToken, teamID, channelID, messageID, content str
 	}
 	refAttachments := append(existingRefAttachments, newRefAttachments...)
 
-	body, mentions, hostedContents, attachments := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, existingInlineImageURLs, true)
+	body, mentions, hostedContents, attachments, err := formatMessageBodyWithImagesAndFiles(content, members, images, refAttachments, existingInlineImageURLs, true)
+	if err != nil {
+		return err
+	}
 	payload := map[string]any{
 		"body": body,
 	}
