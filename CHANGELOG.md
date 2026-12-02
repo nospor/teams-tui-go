@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.4.6] - 2026-12-02
+
+### Features
+
+- *(preview)* **Play GIF frames in the Giphy picker and message view** - ([0940b4a](https://github.com/nospor/teams-tui-go/commit/0940b4adafbb1200d801c87b5c8004b2981c81ad))
+
+
+- *(compose)* **Search Giphy and send a GIF the Teams browser plays** - ([4130f85](https://github.com/nospor/teams-tui-go/commit/4130f85d5c69da474e9cde70bd71ff5c55ce2b29))
+
+
+> Graph cannot host image/gif, so the message points at a Giphy file the
+> browser client turns into a still and a video. The API key is read from
+> the .env next to config.json, and the selected result shows a still
+> preview while browsing.
+
+
+
+### Miscellaneous Tasks
+
+- **Update CHANGELOG.md for v1.4.5 [skip ci]** - ([0444391](https://github.com/nospor/teams-tui-go/commit/0444391845fc67d49a319e13386caef5f5f61b58))
+
+
+
 ## [1.4.5] - 2026-12-02
 
 ### Bug Fixes
