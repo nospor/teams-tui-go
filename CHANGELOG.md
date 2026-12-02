@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.5] - 2026-12-02
+
+### Bug Fixes
+
+- *(channels)* **Keep a late reply under its thread root** - ([ab42ce2](https://github.com/nospor/teams-tui-go/commit/ab42ce29069081620863a9668babf4a092480ce0))
+
+
+
+### Miscellaneous Tasks
+
+- **Update CHANGELOG.md for v1.4.4 [skip ci]** - ([f9319e7](https://github.com/nospor/teams-tui-go/commit/f9319e75d306b8194d6ab485dcac4ba600e123f3))
+
+
+
 ## [1.4.4] - 2026-12-01
 
 ### Bug Fixes
