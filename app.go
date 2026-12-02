@@ -337,7 +337,9 @@ func (a *App) ActivateConversation(id string) {
 	a.SnapToBottom = true
 }
 
-// SetMessages updates the current message list, merging new messages with existing ones.
+// SetMessages updates the current chat transcript, merging new messages with
+// existing ones and sorting newest-first. Channel threads use
+// SetChannelMessages so a later reply stays under its root.
 func (a *App) SetMessages(messages []Message, nextLink string) {
 	if len(a.Messages) == 0 {
 		a.Messages = messages
@@ -392,6 +394,42 @@ done:
 
 	// Only update NextLink if it's currently empty (e.g. first successful load).
 	// If we already have a NextLink, it points to the older history we've reached.
+	if a.NextLink == "" {
+		a.NextLink = nextLink
+	}
+	a.LoadingMessages = false
+}
+
+// SetChannelMessages replaces the visible channel transcript with an already
+// thread-grouped slice (newest thread first). The selected message follows
+// its ID across the reorder. The slice is copied so a later cache merge
+// cannot reorder the pane in place.
+func (a *App) SetChannelMessages(messages []Message, nextLink string) {
+	copied := make([]Message, len(messages))
+	copy(copied, messages)
+
+	selectedID := ""
+	if a.MessageSelectionMode && a.MessageSelectedIndex >= 0 && a.MessageSelectedIndex < len(a.Messages) {
+		selectedID = a.Messages[a.MessageSelectedIndex].ID
+	}
+
+	a.Messages = copied
+
+	if selectedID != "" {
+		for i, msg := range copied {
+			if msg.ID == selectedID {
+				a.MessageSelectedIndex = i
+				break
+			}
+		}
+	}
+	if a.MessageSelectedIndex >= len(a.Messages) {
+		if len(a.Messages) > 0 {
+			a.MessageSelectedIndex = len(a.Messages) - 1
+		} else {
+			a.MessageSelectedIndex = 0
+		}
+	}
 	if a.NextLink == "" {
 		a.NextLink = nextLink
 	}

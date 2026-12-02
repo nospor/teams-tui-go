@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -115,7 +116,7 @@ func GetStoredMessages(conversationID string, limit int) ([]Message, error) {
 		return nil, nil
 	}
 
-	query := `SELECT data FROM messages WHERE conversation_id = ? ORDER BY created_date_time DESC LIMIT ?`
+	query := `SELECT data, is_reply, reply_to_id FROM messages WHERE conversation_id = ? ORDER BY created_date_time DESC LIMIT ?`
 	rows, err := dbConn.Query(query, conversationID, limit)
 	if err != nil {
 		return nil, err
@@ -124,18 +125,97 @@ func GetStoredMessages(conversationID string, limit int) ([]Message, error) {
 
 	var msgs []Message
 	for rows.Next() {
-		var dataStr string
-		if err := rows.Scan(&dataStr); err != nil {
-			return nil, err
-		}
-		var msg Message
-		if err := json.Unmarshal([]byte(dataStr), &msg); err != nil {
+		msg, err := scanStoredMessage(rows)
+		if err != nil {
 			return nil, err
 		}
 		msgs = append(msgs, msg)
 	}
 
 	return msgs, nil
+}
+
+// GetStoredChannelMessages returns up to limit stored channel messages,
+// plus any thread roots those rows reply to, grouped newest thread first.
+// IsReply and ReplyToID are not in the JSON blob, so the thread columns are
+// restored before grouping.
+func GetStoredChannelMessages(conversationID string, limit int) ([]Message, error) {
+	msgs, err := GetStoredMessages(conversationID, limit)
+	if err != nil || len(msgs) == 0 {
+		return msgs, err
+	}
+
+	have := make(map[string]bool, len(msgs))
+	for _, m := range msgs {
+		have[m.ID] = true
+	}
+	var missing []string
+	seen := make(map[string]bool)
+	for _, m := range msgs {
+		if m.IsReply && m.ReplyToID != "" && !have[m.ReplyToID] && !seen[m.ReplyToID] {
+			seen[m.ReplyToID] = true
+			missing = append(missing, m.ReplyToID)
+		}
+	}
+	if len(missing) > 0 {
+		parents, err := getStoredMessagesByIDs(conversationID, missing)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, parents...)
+	}
+	return groupChannelThreads(msgs), nil
+}
+
+func getStoredMessagesByIDs(conversationID string, ids []string) ([]Message, error) {
+	if dbConn == nil || len(ids) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, 0, len(ids)+1)
+	args = append(args, conversationID)
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := `SELECT data, is_reply, reply_to_id FROM messages WHERE conversation_id = ? AND id IN (` + strings.Join(placeholders, ",") + `)`
+	rows, err := dbConn.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var msgs []Message
+	for rows.Next() {
+		msg, err := scanStoredMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs, nil
+}
+
+type storedMessageRow interface {
+	Scan(dest ...any) error
+}
+
+func scanStoredMessage(row storedMessageRow) (Message, error) {
+	var dataStr string
+	var isReply int
+	var replyTo sql.NullString
+	if err := row.Scan(&dataStr, &isReply, &replyTo); err != nil {
+		return Message{}, err
+	}
+	var msg Message
+	if err := json.Unmarshal([]byte(dataStr), &msg); err != nil {
+		return Message{}, err
+	}
+	msg.IsReply = isReply != 0
+	if replyTo.Valid {
+		msg.ReplyToID = replyTo.String
+	}
+	return msg, nil
 }
 
 // SaveNextLink stores the next link for a conversation.

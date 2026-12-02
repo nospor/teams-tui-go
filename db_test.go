@@ -75,6 +75,53 @@ func TestDBOperations(t *testing.T) {
 		t.Errorf("Expected first stored message to be msg-2, got %s", stored[0].ID)
 	}
 
+	// Thread columns are not in the JSON blob; they must survive a round trip.
+	if err := SaveMessages(convID, []Message{{
+		ID:              "reply-1",
+		CreatedDateTime: "2023-01-02T09:00:00Z",
+		MessageType:     "message",
+		IsReply:         true,
+		ReplyToID:       "msg-1",
+		Body:            &MessageBody{Content: ptr("fixed")},
+	}}); err != nil {
+		t.Fatalf("SaveMessages reply failed: %v", err)
+	}
+	stored, err = GetStoredMessages(convID, 10)
+	if err != nil {
+		t.Fatalf("GetStoredMessages reply failed: %v", err)
+	}
+	var foundReply bool
+	for _, m := range stored {
+		if m.ID != "reply-1" {
+			continue
+		}
+		foundReply = true
+		if !m.IsReply || m.ReplyToID != "msg-1" {
+			t.Fatalf("reply flags lost: IsReply=%v ReplyToID=%q", m.IsReply, m.ReplyToID)
+		}
+	}
+	if !foundReply {
+		t.Fatal("stored reply-1 not found")
+	}
+
+	if err := SaveMessages("chan-1", []Message{
+		{ID: "root", CreatedDateTime: "2023-01-01T00:00:00Z", MessageType: "message"},
+		{ID: "late", CreatedDateTime: "2023-01-03T00:00:00Z", MessageType: "message", IsReply: true, ReplyToID: "root"},
+	}); err != nil {
+		t.Fatalf("SaveMessages channel failed: %v", err)
+	}
+	// The time window contains only the reply; the root is loaded because it is the parent.
+	threaded, err := GetStoredChannelMessages("chan-1", 1)
+	if err != nil {
+		t.Fatalf("GetStoredChannelMessages failed: %v", err)
+	}
+	if len(threaded) != 2 || threaded[0].ID != "late" || threaded[1].ID != "root" {
+		t.Fatalf("channel reload = %+v", messageIDs(threaded))
+	}
+	if !threaded[0].IsReply || threaded[0].ReplyToID != "root" || threaded[1].IsReply {
+		t.Fatalf("channel reload flags = reply(%v %s) root(%v)", threaded[0].IsReply, threaded[0].ReplyToID, threaded[1].IsReply)
+	}
+
 	// Test UpdateStoredMessageBody
 	if err := UpdateStoredMessageBody("msg-1", "Hello World (Edited)"); err != nil {
 		t.Fatalf("UpdateStoredMessageBody failed: %v", err)

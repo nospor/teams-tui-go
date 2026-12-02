@@ -1607,29 +1607,12 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 				m.app.SetLoadingMessages(false)
 			}
 		} else {
-			// Cache messages and next link
+			// Cache messages and next link. Merge keeps older pages, then groups
+			// by thread so a new reply stays under its root.
+			var grouped []Message
 			if len(msg.Messages) > 0 {
-				// Merge into the existing cache rather than overwriting it.
-				existing := m.app.CachedMessages[msg.ChannelID]
-				if len(existing) == 0 {
-					m.app.CachedMessages[msg.ChannelID] = msg.Messages
-				} else {
-					idxMap := make(map[string]int, len(existing))
-					for i, em := range existing {
-						idxMap[em.ID] = i
-					}
-					for _, nm := range msg.Messages {
-						if idx, ok := idxMap[nm.ID]; ok {
-							existing[idx] = nm
-						} else {
-							existing = append(existing, nm)
-						}
-					}
-					sort.Slice(existing, func(i, j int) bool {
-						return existing[i].CreatedDateTime > existing[j].CreatedDateTime
-					})
-					m.app.CachedMessages[msg.ChannelID] = existing
-				}
+				grouped = mergeChannelMessages(m.app.CachedMessages[msg.ChannelID], msg.Messages)
+				m.app.CachedMessages[msg.ChannelID] = grouped
 				m.app.CachedNextLink[msg.ChannelID] = msg.NextLink
 				if m.app.Features.SqliteEnabled {
 					go SaveMessages(msg.ChannelID, msg.Messages)
@@ -1650,11 +1633,16 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 
 			if isActiveChannel {
 				m.app.ActivateConversation(msg.ChannelID)
-				prev := m.app.Messages
-				if !messagesEqual(prev, msg.Messages) {
-					m.app.SetMessages(msg.Messages, msg.NextLink)
+				if len(grouped) > 0 {
+					prev := m.app.Messages
+					if !messagesEqual(prev, grouped) {
+						m.app.SetChannelMessages(grouped, msg.NextLink)
+					} else {
+						m.app.SetLoadingMessages(false)
+					}
+				} else {
+					m.app.SetLoadingMessages(false)
 				}
-				m.app.SetLoadingMessages(false)
 			}
 
 			// Update lastMsgID and lastMsgTime
@@ -7795,24 +7783,24 @@ func (m Model) loadChannelMessages(teamID string, channelID string) (Model, tea.
 	m.lastMessageRefresh = time.Now()
 	// 1. Check in-memory cache first
 	if cached, ok := m.app.CachedMessages[channelID]; ok && len(cached) > 0 {
-		m.app.Messages = cached
+		grouped := groupChannelThreads(cached)
+		m.app.CachedMessages[channelID] = grouped
+		m.app.SetChannelMessages(grouped, m.app.CachedNextLink[channelID])
 		m.app.NextLink = m.app.CachedNextLink[channelID]
-		m.app.SetLoadingMessages(false)
 		m.app.SnapToBottom = true
 		return m, nil
 	}
 
 	// 2. If SQLite enabled, check DB
 	if m.app.Features.SqliteEnabled {
-		dbMsgs, err := GetStoredMessages(channelID, ResolveMessageLimit())
+		dbMsgs, err := GetStoredChannelMessages(channelID, ResolveMessageLimit())
 		if err == nil && len(dbMsgs) > 0 {
 			m.app.CachedMessages[channelID] = dbMsgs
 			nextLink, _ := GetNextLink(channelID)
 			m.app.CachedNextLink[channelID] = nextLink
 
-			m.app.Messages = dbMsgs
+			m.app.SetChannelMessages(dbMsgs, nextLink)
 			m.app.NextLink = nextLink
-			m.app.SetLoadingMessages(false)
 			m.app.SnapToBottom = true
 			// Still fetch the latest messages in the background to update the DB and cache!
 			return m, loadChannelMessagesCmd(m.clientID, teamID, channelID)

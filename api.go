@@ -3253,42 +3253,122 @@ func GetChannelMessages(accessToken, teamID, channelID string, top int) ([]Messa
 		}
 	}
 
-	// Sort root messages by last activity (the latest timestamp among the root and all its
-	// replies), oldest-first. This ensures that a thread receiving a new reply is promoted
-	// to the bottom of the visible channel view — consistent with Teams/Slack/Discord UX.
-	lastActivity := func(root Message) string {
-		ts := root.CreatedDateTime
-		for _, r := range replyMap[root.ID] {
+	var flat []Message
+	for _, root := range rootMsgs {
+		flat = append(flat, root)
+		flat = append(flat, replyMap[root.ID]...)
+	}
+
+	// Filter out non-downloadable attachments (like rich cards and URL previews)
+	FilterMessagesAttachments(flat)
+
+	// Newest thread first. The UI iterates from the end so the thread with the
+	// latest reply is at the bottom, with that reply still under its root.
+	return groupChannelThreads(flat), next, nil
+}
+
+// groupChannelThreads orders channel messages as threads: each root followed by
+// its replies (oldest reply first), newest thread first. A reply stays under
+// the root named by ReplyToID. The UI walks this slice backwards, so the thread
+// with the latest activity renders at the bottom.
+func groupChannelThreads(msgs []Message) []Message {
+	if len(msgs) == 0 {
+		return msgs
+	}
+
+	byID := make(map[string]Message, len(msgs))
+	ids := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		if _, ok := byID[m.ID]; !ok {
+			ids = append(ids, m.ID)
+		}
+		byID[m.ID] = m
+	}
+
+	var roots []Message
+	rootIDs := make(map[string]bool)
+	for _, id := range ids {
+		m := byID[id]
+		if m.IsReply {
+			continue
+		}
+		roots = append(roots, m)
+		rootIDs[m.ID] = true
+	}
+
+	replies := make(map[string][]Message)
+	var orphans []Message
+	for _, id := range ids {
+		m := byID[id]
+		if !m.IsReply {
+			continue
+		}
+		if m.ReplyToID != "" && rootIDs[m.ReplyToID] {
+			replies[m.ReplyToID] = append(replies[m.ReplyToID], m)
+			continue
+		}
+		orphans = append(orphans, m)
+	}
+
+	type thread struct {
+		root    Message
+		replies []Message
+	}
+	threads := make([]thread, 0, len(roots)+len(orphans))
+	for _, root := range roots {
+		threads = append(threads, thread{root: root, replies: replies[root.ID]})
+	}
+	for _, orphan := range orphans {
+		threads = append(threads, thread{root: orphan})
+	}
+
+	lastActivity := func(t thread) string {
+		ts := t.root.CreatedDateTime
+		for _, r := range t.replies {
 			if r.CreatedDateTime > ts {
 				ts = r.CreatedDateTime
 			}
 		}
 		return ts
 	}
-	sort.Slice(rootMsgs, func(i, j int) bool {
-		return lastActivity(rootMsgs[i]) < lastActivity(rootMsgs[j])
+	sort.SliceStable(threads, func(i, j int) bool {
+		return lastActivity(threads[i]) < lastActivity(threads[j])
 	})
 
-	// Build thread-grouped list: each root followed by its replies in chronological order.
-	// The final slice is oldest-first; the UI iterates in reverse to render newest at bottom.
-	var allMsgs []Message
-	for _, root := range rootMsgs {
-		allMsgs = append(allMsgs, root)
-		replies := replyMap[root.ID]
-		sort.Slice(replies, func(i, j int) bool {
-			return replies[i].CreatedDateTime < replies[j].CreatedDateTime
+	all := make([]Message, 0, len(ids))
+	for _, t := range threads {
+		all = append(all, t.root)
+		rs := t.replies
+		sort.SliceStable(rs, func(i, j int) bool {
+			return rs[i].CreatedDateTime < rs[j].CreatedDateTime
 		})
-		allMsgs = append(allMsgs, replies...)
+		all = append(all, rs...)
 	}
-
-	// Filter out non-downloadable attachments (like rich cards and URL previews)
-	FilterMessagesAttachments(allMsgs)
-
-	// Reverse so the slice is newest-first (matching the chat message convention;
-	// the UI iterates from len-1 downward to render oldest at top, newest at bottom).
-	for i, j := 0, len(allMsgs)-1; i < j; i, j = i+1, j-1 {
-		allMsgs[i], allMsgs[j] = allMsgs[j], allMsgs[i]
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
 	}
+	return all
+}
 
-	return allMsgs, next, nil
+// mergeChannelMessages keeps messages already cached, lets fresh copies win on
+// ID, and returns the result grouped into threads.
+func mergeChannelMessages(existing, fresh []Message) []Message {
+	if len(existing) == 0 {
+		return groupChannelThreads(fresh)
+	}
+	merged := make([]Message, len(existing))
+	copy(merged, existing)
+	idx := make(map[string]int, len(merged)+len(fresh))
+	for i, m := range merged {
+		idx[m.ID] = i
+	}
+	for _, nm := range fresh {
+		if i, ok := idx[nm.ID]; ok {
+			merged[i] = nm
+		} else {
+			idx[nm.ID] = len(merged)
+			merged = append(merged, nm)
+		}
+	}
+	return groupChannelThreads(merged)
 }
