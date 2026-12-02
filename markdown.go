@@ -232,6 +232,8 @@ func containsMarkdown(s string) bool {
 // that **bold**, *italic*, `code`, etc. are preserved in the edit box.
 // When attachments are provided, reference file <attachment> tags are rendered
 // as [File: name] placeholders for readability in the external editor.
+// An HTML table becomes a Markdown pipe table, one row per <tr>. Paragraphs
+// inside a cell stay in that cell. Messages without a table are unchanged.
 func HTMLToMarkdown(htmlContent string, attachments []MessageAttachment) string {
 	if htmlContent == "" {
 		return ""
@@ -273,7 +275,28 @@ func HTMLToMarkdown(htmlContent string, attachments []MessageAttachment) string 
 
 	lastChar := rune(0)
 	tagAddedNewline := false
+
+	// Table cells are buffered so a <p> inside a <td> does not become its own
+	// paragraph. Inline markers still go into the cell.
+	tableDepth := 0
+	inCell := false
+	rowOpen := false
+	rowHeader := false
+	cellSpan := 1
+	var cellBuf strings.Builder
+	var tableRows []markdownTableRow
+	var currentRow []string
+
 	ensureNewline := func() {
+		if inCell {
+			if cellBuf.Len() > 0 && !strings.HasSuffix(cellBuf.String(), " ") {
+				cellBuf.WriteByte(' ')
+			}
+			return
+		}
+		if tableDepth > 0 {
+			return
+		}
 		if lastChar != '\n' && sb.Len() > 0 {
 			sb.WriteRune('\n')
 			lastChar = '\n'
@@ -283,24 +306,91 @@ func HTMLToMarkdown(htmlContent string, attachments []MessageAttachment) string 
 		if s == "" {
 			return
 		}
+		if inCell {
+			cellBuf.WriteString(s)
+			return
+		}
+		if tableDepth > 0 {
+			return
+		}
 		sb.WriteString(s)
 		lastChar = rune(s[len(s)-1])
 	}
 
 	// Helper: push a span onto the stack and write its open delimiter.
 	pushSpan := func(open, close string) {
-		sb.WriteString(open)
+		write(open)
 		spanStack = append(spanStack, inlineSpan{open, close})
 	}
 	// Helper: pop the most-recently-pushed matching span and write its close.
 	popSpan := func(open string) {
 		for i := len(spanStack) - 1; i >= 0; i-- {
 			if spanStack[i].open == open {
-				sb.WriteString(spanStack[i].close)
+				write(spanStack[i].close)
 				spanStack = append(spanStack[:i], spanStack[i+1:]...)
 				return
 			}
 		}
+	}
+
+	closeCell := func() {
+		if !inCell {
+			return
+		}
+		currentRow = append(currentRow, markdownTableCell(cellBuf.String()))
+		for span := cellSpan; span > 1; span-- {
+			currentRow = append(currentRow, "")
+		}
+		cellBuf.Reset()
+		inCell = false
+		cellSpan = 1
+	}
+	closeRow := func() {
+		closeCell()
+		if !rowOpen {
+			return
+		}
+		tableRows = append(tableRows, markdownTableRow{cells: currentRow, header: rowHeader})
+		currentRow = nil
+		rowOpen = false
+		rowHeader = false
+	}
+	openCell := func(span int) {
+		if tableDepth != 1 {
+			return
+		}
+		closeCell()
+		if !rowOpen {
+			currentRow = []string{}
+			rowOpen = true
+		}
+		if span < 1 {
+			span = 1
+		}
+		cellSpan = span
+		inCell = true
+		cellBuf.Reset()
+	}
+	emitTable := func() {
+		closeRow()
+		rendered := formatMarkdownTable(tableRows)
+		tableRows = nil
+		currentRow = nil
+		rowOpen = false
+		rowHeader = false
+		inCell = false
+		cellBuf.Reset()
+		cellSpan = 1
+		if rendered == "" {
+			return
+		}
+		if sb.Len() > 0 && lastChar != '\n' {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(rendered)
+		sb.WriteByte('\n')
+		lastChar = '\n'
+		tagAddedNewline = true
 	}
 
 	for {
@@ -351,10 +441,45 @@ func HTMLToMarkdown(htmlContent string, attachments []MessageAttachment) string 
 			case "br":
 				if inCodeSpan {
 					codeSpanBuf.WriteRune('\n')
+				} else if inCell || tableDepth > 0 {
+					ensureNewline()
 				} else {
 					write("\n")
 					lastChar = '\n'
 					tagAddedNewline = true
+				}
+			case "table":
+				if tableDepth == 0 {
+					tableRows = nil
+					currentRow = nil
+					rowOpen = false
+					rowHeader = false
+					inCell = false
+					cellBuf.Reset()
+					cellSpan = 1
+				}
+				tableDepth++
+			case "tr":
+				if tableDepth == 1 {
+					closeRow()
+					currentRow = []string{}
+					rowOpen = true
+					rowHeader = false
+				}
+			case "th":
+				if tableDepth == 1 {
+					rowHeader = true
+					openCell(tableColspan(token.Attr))
+					if tt == golanghtml.SelfClosingTagToken {
+						closeCell()
+					}
+				}
+			case "td":
+				if tableDepth == 1 {
+					openCell(tableColspan(token.Attr))
+					if tt == golanghtml.SelfClosingTagToken {
+						closeCell()
+					}
 				}
 			case "img":
 				imgCounter++
@@ -426,13 +551,32 @@ func HTMLToMarkdown(htmlContent string, attachments []MessageAttachment) string 
 				}
 			case "li":
 				ensureNewline()
-				tagAddedNewline = true
+				if !inCell && tableDepth == 0 {
+					tagAddedNewline = true
+				}
 			case "p", "div":
 				if blockContentDepth > 0 {
 					blockContentDepth--
 				}
 				ensureNewline()
-				tagAddedNewline = true
+				if !inCell && tableDepth == 0 {
+					tagAddedNewline = true
+				}
+			case "td", "th":
+				if tableDepth == 1 {
+					closeCell()
+				}
+			case "tr":
+				if tableDepth == 1 {
+					closeRow()
+				}
+			case "table":
+				if tableDepth == 1 {
+					tableDepth = 0
+					emitTable()
+				} else if tableDepth > 1 {
+					tableDepth--
+				}
 			}
 
 		case golanghtml.TextToken:
@@ -458,9 +602,10 @@ func HTMLToMarkdown(htmlContent string, attachments []MessageAttachment) string 
 			}
 			// Outside code/pre: treat any whitespace-only text node as a
 			// blank-line placeholder (Teams uses both &nbsp; and plain spaces
-			// for empty paragraphs depending on context).
+			// for empty paragraphs depending on context). Inside a table those
+			// gaps are not paragraphs.
 			if strings.TrimSpace(strings.ReplaceAll(text, "\u00A0", "")) == "" {
-				if text == "" {
+				if text == "" || inCell || tableDepth > 0 {
 					continue
 				}
 				ensureNewline()
@@ -470,6 +615,11 @@ func HTMLToMarkdown(htmlContent string, attachments []MessageAttachment) string 
 			}
 			write(text)
 		}
+	}
+
+	if tableDepth > 0 {
+		tableDepth = 0
+		emitTable()
 	}
 
 	result := sb.String()
@@ -482,6 +632,90 @@ func HTMLToMarkdown(htmlContent string, attachments []MessageAttachment) string 
 		result = restoreFilePlaceholdersInText(result, refFileNames)
 	}
 	return result
+}
+
+type markdownTableRow struct {
+	cells  []string
+	header bool
+}
+
+// markdownTableCell flattens a cell to one line and escapes pipes so they
+// stay inside the cell.
+func markdownTableCell(s string) string {
+	s = flattenTableCell(s)
+	return strings.ReplaceAll(s, "|", "\\|")
+}
+
+func markdownRowEmpty(cells []string) bool {
+	for _, cell := range cells {
+		if strings.TrimSpace(cell) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// formatMarkdownTable renders rows as a GitHub-style pipe table. The first
+// row is the header when the HTML did not mark any <th>.
+func formatMarkdownTable(rows []markdownTableRow) string {
+	cols := 0
+	var kept []markdownTableRow
+	for _, row := range rows {
+		if markdownRowEmpty(row.cells) {
+			continue
+		}
+		if len(row.cells) > cols {
+			cols = len(row.cells)
+		}
+		kept = append(kept, row)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	if cols < 2 {
+		var b strings.Builder
+		for i, row := range kept {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			if len(row.cells) > 0 {
+				b.WriteString(row.cells[0])
+			}
+		}
+		return b.String()
+	}
+
+	headerRows := 0
+	for headerRows < len(kept) && kept[headerRows].header {
+		headerRows++
+	}
+	if headerRows == 0 {
+		headerRows = 1
+	}
+
+	var b strings.Builder
+	writeRow := func(cells []string) {
+		for len(cells) < cols {
+			cells = append(cells, "")
+		}
+		for i := 0; i < cols; i++ {
+			b.WriteString("| ")
+			b.WriteString(cells[i])
+			b.WriteString(" ")
+		}
+		b.WriteString("|\n")
+	}
+	for i := 0; i < headerRows; i++ {
+		writeRow(kept[i].cells)
+	}
+	for i := 0; i < cols; i++ {
+		b.WriteString("| --- ")
+	}
+	b.WriteString("|\n")
+	for i := headerRows; i < len(kept); i++ {
+		writeRow(kept[i].cells)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // restoreFilePlaceholdersInText reinserts [File: name] markers into message text.

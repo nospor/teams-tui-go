@@ -2174,6 +2174,8 @@ var urlRegex = regexp.MustCompile(`https?://[^\s<>"]+`)
 // terminal display. It returns the rendered text and a lipgloss-compatible
 // styled string (where special elements are coloured).
 // chatNames maps conversation IDs to display names for forwarded-message quotes.
+// An HTML table becomes one " | "-separated line per row. The message pane
+// realigns those lines to the panel width; messages without a table are unchanged.
 func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []MessageMention, chatNames map[string]string) string {
 	if htmlContent == "" {
 		return ""
@@ -2263,6 +2265,133 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 		return "\x1b[" + strings.Join(params, ";") + "m" + text + "\x1b[0m"
 	}
 
+	// Table cells are buffered and emitted as pipe rows. Inline styles still
+	// apply inside a cell; block tags there become spaces instead of new lines.
+	tableDepth := 0
+	inCell := false
+	rowOpen := false
+	cellSpan := 1
+	var cellBuf strings.Builder
+	var tableRows [][]string
+	var currentRow []string
+
+	writeOut := func(s string) {
+		if s == "" {
+			return
+		}
+		if inCell {
+			cellBuf.WriteString(s)
+		} else if tableDepth == 0 {
+			sb.WriteString(s)
+		} else {
+			return
+		}
+		r, size := utf8.DecodeLastRuneInString(s)
+		if size > 0 {
+			lastChar = r
+		}
+	}
+
+	// writeBreak starts a new line outside a table. Inside a cell it inserts a
+	// single space so a paragraph does not become its own message line.
+	writeBreak := func() bool {
+		if inCell {
+			if cellBuf.Len() > 0 && lastChar != ' ' && lastChar != '\n' && lastChar != 0 {
+				cellBuf.WriteByte(' ')
+				lastChar = ' '
+			}
+			return false
+		}
+		if tableDepth > 0 {
+			return false
+		}
+		if lastChar != '\n' && sb.Len() > 0 {
+			sb.WriteByte('\n')
+			lastChar = '\n'
+			return true
+		}
+		return false
+	}
+
+	noteBlockEnd := func() {
+		wrote := writeBreak()
+		if inCell || tableDepth > 0 {
+			return
+		}
+		if wrote || lastChar == '\n' || sb.Len() == 0 {
+			tagAddedNewline = true
+		}
+	}
+
+	closeCell := func() {
+		if !inCell {
+			return
+		}
+		text := sanitizeTableCell(cellBuf.String())
+		currentRow = append(currentRow, text)
+		for span := cellSpan; span > 1; span-- {
+			currentRow = append(currentRow, "")
+		}
+		cellBuf.Reset()
+		inCell = false
+		cellSpan = 1
+	}
+
+	closeRow := func() {
+		closeCell()
+		if !rowOpen {
+			return
+		}
+		tableRows = append(tableRows, currentRow)
+		currentRow = nil
+		rowOpen = false
+	}
+
+	openCell := func(span int) {
+		if tableDepth != 1 {
+			return
+		}
+		closeCell()
+		if !rowOpen {
+			currentRow = []string{}
+			rowOpen = true
+		}
+		if span < 1 {
+			span = 1
+		}
+		cellSpan = span
+		inCell = true
+		cellBuf.Reset()
+		lastChar = 0
+	}
+
+	emitTable := func() {
+		closeRow()
+		rendered := formatPipeTable(tableRows)
+		tableRows = nil
+		currentRow = nil
+		rowOpen = false
+		inCell = false
+		cellBuf.Reset()
+		cellSpan = 1
+		if rendered == "" {
+			if sb.Len() > 0 {
+				r, _ := utf8.DecodeLastRuneInString(sb.String())
+				lastChar = r
+			}
+			return
+		}
+		// lastChar tracks cell text while a table is open, so the line break
+		// before the grid has to be decided from the text already written.
+		if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString(rendered)
+		sb.WriteByte('\n')
+		lastChar = '\n'
+		tagAddedNewline = true
+	}
+
 	for {
 		tt := tokenizer.Next()
 		if tt == html.ErrorToken {
@@ -2315,16 +2444,38 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 					}
 				}
 
+			// ---- tables ----
+			case "table":
+				if tableDepth == 0 {
+					tableRows = nil
+					currentRow = nil
+					rowOpen = false
+					inCell = false
+					cellBuf.Reset()
+					cellSpan = 1
+				}
+				tableDepth++
+			case "tr":
+				if tableDepth == 1 {
+					closeRow()
+					currentRow = []string{}
+					rowOpen = true
+				}
+			case "td", "th":
+				if tableDepth == 1 {
+					openCell(tableColspan(token.Attr))
+					if tt == html.SelfClosingTagToken {
+						closeCell()
+					}
+				}
+
 			// ---- lists ----
 			case "ul":
 				listStack = append(listStack, listInfo{ordered: false})
 			case "ol":
 				listStack = append(listStack, listInfo{ordered: true})
 			case "li":
-				if lastChar != '\n' && sb.Len() > 0 {
-					sb.WriteRune('\n')
-					lastChar = '\n'
-				}
+				writeBreak()
 				if len(listStack) > 0 {
 					info := &listStack[len(listStack)-1]
 					indent := strings.Repeat("  ", len(listStack)-1)
@@ -2335,8 +2486,7 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 					} else {
 						prefix = bulletStyle.Render(indent + "• ")
 					}
-					sb.WriteString(prefix)
-					lastChar = ' '
+					writeOut(prefix)
 				}
 				tagAddedNewline = false
 
@@ -2363,8 +2513,7 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 				if inLink {
 					content = fmt.Sprintf("\x1b]8;;%s\x1b\\%s\x1b]8;;\x1b\\", currentLinkURL, content)
 				}
-				sb.WriteString(content)
-				lastChar = 'e'
+				writeOut(content)
 
 			case "attachment":
 				var attID string
@@ -2378,12 +2527,9 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 					if att.Content != nil {
 						quote := attachmentQuoteLine(att, chatNames)
 						if quote != "" {
-							if sb.Len() > 0 && lastChar != '\n' {
-								sb.WriteRune('\n')
-							}
-							sb.WriteString(quote)
-							sb.WriteRune('\n')
-							lastChar = '\n'
+							writeBreak()
+							writeOut(quote)
+							writeBreak()
 							continue
 						}
 					}
@@ -2398,8 +2544,7 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 								name = *att.Name
 							}
 							if blockContentDepth > 0 {
-								sb.WriteString(formatInlineFileAttachment(name))
-								lastChar = 't'
+								writeOut(formatInlineFileAttachment(name))
 							} else {
 								refFileNames = append(refFileNames, name)
 							}
@@ -2407,8 +2552,7 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 						}
 					}
 					orangeText := lipgloss.NewStyle().Foreground(lipgloss.Color("#FF8700")).Render("Attachment")
-					sb.WriteString("📎 " + orangeText)
-					lastChar = 't'
+					writeOut("📎 " + orangeText)
 				}
 
 			case "emoji":
@@ -2420,17 +2564,11 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 					}
 				}
 				if altText != "" {
-					sb.WriteString(altText)
-					r, _ := utf8.DecodeLastRuneInString(altText)
-					lastChar = r
+					writeOut(altText)
 				}
 
 			case "br":
-				if lastChar != '\n' && sb.Len() > 0 {
-					sb.WriteRune('\n')
-					lastChar = '\n'
-				}
-				tagAddedNewline = true
+				noteBlockEnd()
 
 			// Block-level elements — closing tag emits newline.
 			case "p", "div":
@@ -2467,45 +2605,48 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 			case "at":
 				inMention = false
 
+			// ---- tables ----
+			case "td", "th":
+				if tableDepth == 1 {
+					closeCell()
+				}
+			case "tr":
+				if tableDepth == 1 {
+					closeRow()
+				}
+			case "table":
+				if tableDepth == 1 {
+					tableDepth = 0
+					emitTable()
+				} else if tableDepth > 1 {
+					tableDepth--
+				}
+
 			// ---- lists ----
 			case "ul", "ol":
 				if len(listStack) > 0 {
 					listStack = listStack[:len(listStack)-1]
 				}
 			case "li":
-				if lastChar != '\n' && sb.Len() > 0 {
-					sb.WriteRune('\n')
-					lastChar = '\n'
-				}
-				tagAddedNewline = true
+				noteBlockEnd()
 
 			case "p", "div":
 				if blockContentDepth > 0 {
 					blockContentDepth--
 				}
-				if lastChar != '\n' && sb.Len() > 0 {
-					sb.WriteRune('\n')
-					lastChar = '\n'
-				}
-				tagAddedNewline = true
+				noteBlockEnd()
 			case "pre":
-				if lastChar != '\n' && sb.Len() > 0 {
-					sb.WriteRune('\n')
-					lastChar = '\n'
-				}
-				tagAddedNewline = true
+				noteBlockEnd()
 			case "br":
-				if lastChar != '\n' && sb.Len() > 0 {
-					sb.WriteRune('\n')
-					lastChar = '\n'
-				}
-				tagAddedNewline = true
+				noteBlockEnd()
 			case "a":
 				if inLink {
 					lt := strings.TrimSpace(linkText.String())
-					if lt != "" && lt != currentLinkURL && !strings.Contains(currentLinkURL, lt) {
+					// Inside a cell the visible text is already an OSC 8 link.
+					// Repeating the URL would blow the column out.
+					if !inCell && lt != "" && lt != currentLinkURL && !strings.Contains(currentLinkURL, lt) {
 						diag := lipgloss.NewStyle().Foreground(lipgloss.Color("#888888")).Render(" (" + currentLinkURL + ")")
-						sb.WriteString(diag)
+						writeOut(diag)
 					}
 					inLink = false
 					currentLinkURL = ""
@@ -2529,6 +2670,14 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 				// IMPORTANT: We do NOT skip non-breaking spaces (\u00A0) as they are used
 				// to represent intentional empty lines or indentation.
 				if !inPre && lastChar == '\n' && strings.TrimSpace(text) == "" && !strings.Contains(text, "\u00A0") {
+					continue
+				}
+				// Gaps between table tags are not cell content. Inside a cell,
+				// the same gaps must not become extra spaces around the text.
+				if inCell && !inPre && strings.TrimSpace(strings.ReplaceAll(text, "\u00A0", "")) == "" {
+					continue
+				}
+				if tableDepth > 0 && !inCell {
 					continue
 				}
 
@@ -2556,11 +2705,14 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 					})
 				}
 
-				sb.WriteString(styledText)
-				r, _ := utf8.DecodeLastRuneInString(styledText)
-				lastChar = r
+				writeOut(styledText)
 			}
 		}
+	}
+
+	if tableDepth > 0 {
+		tableDepth = 0
+		emitTable()
 	}
 
 	result := sb.String()
@@ -2575,6 +2727,25 @@ func HTMLToText(htmlContent string, attachments []MessageAttachment, mentions []
 		result = restoreInlineFileAttachmentsDisplay(result, refFileNames)
 	}
 	return result
+}
+
+func tableColspan(attrs []html.Attribute) int {
+	for _, attr := range attrs {
+		if attr.Key != "colspan" {
+			continue
+		}
+		n := 0
+		for _, r := range attr.Val {
+			if r < '0' || r > '9' {
+				break
+			}
+			n = n*10 + int(r-'0')
+		}
+		if n > 1 {
+			return n
+		}
+	}
+	return 1
 }
 
 func formatInlineFileAttachment(name string) string {

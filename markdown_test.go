@@ -52,8 +52,8 @@ func TestMarkdownToHTMLWithLinks(t *testing.T) {
 			expected: `<p>Do not linkify <code>https://google.com</code> here</p>`,
 		},
 		{
-			name:     "URL inside multiline code block",
-			input:    "```go\n// https://google.com\nfmt.Println(\"ok\")\n```",
+			name:  "URL inside multiline code block",
+			input: "```go\n// https://google.com\nfmt.Println(\"ok\")\n```",
 			expected: `<pre><code class="language-go">// https://google.com
 fmt.Println(&#34;ok&#34;)</code></pre>`,
 		},
@@ -206,6 +206,39 @@ func TestWrapBodyHTMLForInlineAttachments(t *testing.T) {
 	got := wrapBodyHTMLForInlineAttachments(in)
 	if !strings.HasPrefix(got, "<p>") || !strings.HasSuffix(got, "</p>") {
 		t.Fatalf("expected paragraph wrapper, got %q", got)
+	}
+}
+
+func TestHTMLToMarkdownTable(t *testing.T) {
+	html := `<p>Summary of Outstanding Issues:</p><p>&nbsp;</p>` +
+		`<table><tbody>` +
+		`<tr><th><p><b>Issue Id</b></p></th><th><p><b>Summary</b></p></th><th><p><b>State</b></p></th><th><p><b>Assignee</b></p></th></tr>` +
+		`<tr><td><p>SRDS-126</p></td><td><p>Auth: Purchase an access license online (OUAS feature)</p></td><td><p>Submitted</p></td><td><p>peter.howe</p></td></tr>` +
+		`<tr><td><p>SRDS-96</p></td><td><p>API | partner</p></td><td><p>Submitted</p></td><td></td></tr>` +
+		`</tbody></table>` +
+		`<p>tagged as Post_Closure</p>`
+	got := HTMLToMarkdown(html, nil)
+	want := "Summary of Outstanding Issues:\n" +
+		"\n" +
+		"| **Issue Id** | **Summary** | **State** | **Assignee** |\n" +
+		"| --- | --- | --- | --- |\n" +
+		"| SRDS-126 | Auth: Purchase an access license online (OUAS feature) | Submitted | peter.howe |\n" +
+		"| SRDS-96 | API \\| partner | Submitted |  |\n" +
+		"tagged as Post_Closure"
+	if got != want {
+		t.Errorf("\nExpected:\n%s\n\nGot:\n%s", want, got)
+	}
+}
+
+func TestHTMLToMarkdownTableColspan(t *testing.T) {
+	html := `<table>` +
+		`<tr><td colspan="2">Wide</td><td>End</td></tr>` +
+		`<tr><td>A</td><td></td><td>C</td></tr>` +
+		`</table>`
+	got := HTMLToMarkdown(html, nil)
+	want := "| Wide |  | End |\n| --- | --- | --- |\n| A |  | C |"
+	if got != want {
+		t.Errorf("\nExpected:\n%s\n\nGot:\n%s", want, got)
 	}
 }
 

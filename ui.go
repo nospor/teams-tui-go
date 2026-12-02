@@ -4583,7 +4583,7 @@ func (m Model) getWrappedMessageLines(msg *Message, maxW int, searchQuery string
 		}
 	}
 
-	lines := wordWrap(body, maxW)
+	lines := layoutMessageBody(body, maxW)
 	msg.WrappedWidthCached = maxW
 	msg.WrappedQueryCached = queryKey
 	msg.WrappedLinesCached = lines
@@ -5691,7 +5691,7 @@ func (m Model) renderSearchPopup(w, h int) string {
 				if bodyW < 10 {
 					bodyW = 10
 				}
-				bodyLines := wordWrap(body, bodyW)
+				bodyLines := layoutMessageBody(body, bodyW)
 				hSum += len(bodyLines) + 1 // body lines + 1 header line
 
 				// Add gap indicator height if applicable
@@ -5799,7 +5799,7 @@ func (m Model) renderSearchPopup(w, h int) string {
 			if bodyW < 10 {
 				bodyW = 10
 			}
-			bodyLines := wordWrap(body, bodyW)
+			bodyLines := layoutMessageBody(body, bodyW)
 
 			var itemLines []string
 			itemLines = append(itemLines, header)
@@ -6620,7 +6620,7 @@ func (m Model) renderMessagePopup(w, h int) string {
 	body := m.messagePlainText(&msg)
 	var wrappedBody []string
 	if body != "" {
-		wrappedBody = wordWrap(body, contentW)
+		wrappedBody = layoutMessageBody(body, contentW)
 	}
 
 	var bodyLines []string
