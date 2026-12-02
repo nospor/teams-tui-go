@@ -9,11 +9,11 @@ import (
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
-	_ "image/png"
 	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbletea"
 	"github.com/nfnt/resize"
@@ -78,6 +78,140 @@ type MsgPreviewDownloaded struct {
 	Err      error
 }
 
+// attachmentGIFMaxBytes skips compositing a huge chat GIF and leaves the still frame.
+const attachmentGIFMaxBytes = 8 << 20
+
+// MsgAttachmentGIF carries composited frames for a message-preview GIF.
+// An empty Frames slice leaves the still on screen.
+type MsgAttachmentGIF struct {
+	Request int
+	Path    string
+	Frames  []giphyAnimFrame
+}
+
+// MsgAttachmentGIFFrame advances the message-preview GIF by one frame.
+type MsgAttachmentGIFFrame struct {
+	Request int
+}
+
+func (a *App) resetAttachmentGIF() {
+	if a == nil {
+		return
+	}
+	a.AttachmentGIFPath = ""
+	a.AttachmentGIFFrames = nil
+	a.AttachmentGIFFrame = 0
+	a.AttachmentGIFRequest++
+}
+
+func attachmentGIFDir(cachePath string) (string, error) {
+	dir, err := GetCacheDir()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte("attach:" + cachePath))
+	return filepath.Join(dir, "gif-previews", hex.EncodeToString(sum[:])), nil
+}
+
+// ensureAttachmentGIF composites a cached GIF. A PNG, a one-frame GIF, or a
+// file over attachmentGIFMaxBytes returns no frames.
+func ensureAttachmentGIF(cachePath string) ([]giphyAnimFrame, error) {
+	st, err := os.Stat(cachePath)
+	if err != nil || st.Size() == 0 || st.Size() > attachmentGIFMaxBytes {
+		return nil, nil
+	}
+	data, err := os.ReadFile(cachePath)
+	if err != nil || !isGIF(data) {
+		return nil, nil
+	}
+	dir, err := attachmentGIFDir(cachePath)
+	if err != nil {
+		return nil, err
+	}
+	if frames, ok := loadCachedGiphyFrames(dir); ok {
+		return frames, nil
+	}
+	return buildGiphyAnimationFrames(dir, data)
+}
+
+func prepareAttachmentGIFCmd(cachePath string, request int) tea.Cmd {
+	return func() tea.Msg {
+		frames, err := ensureAttachmentGIF(cachePath)
+		if err != nil || len(frames) < 2 {
+			return MsgAttachmentGIF{Request: request, Path: cachePath}
+		}
+		return MsgAttachmentGIF{Request: request, Path: cachePath, Frames: frames}
+	}
+}
+
+func attachmentGIFFrameCmd(request int, delay time.Duration) tea.Cmd {
+	if delay < time.Millisecond {
+		delay = 100 * time.Millisecond
+	}
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return MsgAttachmentGIFFrame{Request: request}
+	})
+}
+
+// attachmentPreviewImagePath is the file drawn for the open attachment: the
+// current composited frame, or the downloaded file until those frames exist.
+func (m Model) attachmentPreviewImagePath(still string) string {
+	if m.app == nil || still == "" || m.app.AttachmentGIFPath != still {
+		return still
+	}
+	frames := m.app.AttachmentGIFFrames
+	if len(frames) == 0 {
+		return still
+	}
+	i := m.app.AttachmentGIFFrame
+	if i < 0 || i >= len(frames) {
+		i = 0
+	}
+	if p := frames[i].Path; p != "" {
+		if st, err := os.Stat(p); err == nil && st.Size() > 0 {
+			return p
+		}
+	}
+	return still
+}
+
+// selectedAttachmentCachePath is the preview file for the highlighted image.
+func (m Model) selectedAttachmentCachePath() (string, bool) {
+	if m.app == nil || !m.app.AttachmentCursorMode {
+		return "", false
+	}
+	if m.app.MessageSelectedIndex < 0 || m.app.MessageSelectedIndex >= len(m.app.Messages) {
+		return "", false
+	}
+	vAtts := viewableAttachments(m.app.Messages[m.app.MessageSelectedIndex])
+	if m.app.AttachmentSelectedIndex < 0 || m.app.AttachmentSelectedIndex >= len(vAtts) {
+		return "", false
+	}
+	att := vAtts[m.app.AttachmentSelectedIndex]
+	if !isImageAttachment(att) || att.ContentURL == nil || *att.ContentURL == "" {
+		return "", false
+	}
+	path, err := getAttachmentCachePath(att)
+	if err != nil {
+		return "", false
+	}
+	return path, true
+}
+
+func (m Model) startAttachmentGIF(cachePath string) (Model, tea.Cmd) {
+	if cachePath == "" || !m.app.MessagePopupMode || !m.app.AttachmentCursorMode {
+		return m, nil
+	}
+	if cachePath == m.app.AttachmentGIFPath {
+		return m, nil
+	}
+	m.app.AttachmentGIFPath = cachePath
+	m.app.AttachmentGIFFrames = nil
+	m.app.AttachmentGIFFrame = 0
+	m.app.AttachmentGIFRequest++
+	return m, prepareAttachmentGIFCmd(cachePath, m.app.AttachmentGIFRequest)
+}
+
 // downloadPreviewCmd downloads a file attachment to cache silently.
 func downloadPreviewCmd(clientID, fileURL, destPath string) tea.Cmd {
 	return func() tea.Msg {
@@ -88,6 +222,39 @@ func downloadPreviewCmd(clientID, fileURL, destPath string) tea.Cmd {
 		err = DownloadFile(token, fileURL, destPath)
 		return MsgPreviewDownloaded{DestPath: destPath, Err: err}
 	}
+}
+
+// kittySeqCache remembers encoded placements for one preview box. A GIF loop
+// then reuses each frame instead of resampling it on every tick.
+type kittySeqCache struct {
+	x, y, cols, rows int
+	cellW, cellH     int
+	seqs             map[string]string
+}
+
+// cachedKittySequence returns the Kitty placement for this image and box,
+// resampling only the first time that file is shown at this size.
+func (m Model) cachedKittySequence(path string, x, y, cols, rows int) string {
+	if m.kittySeq == nil {
+		return kittyImageSequence(path, x, y, cols, rows)
+	}
+	cellW, cellH := getCellSize()
+	c := m.kittySeq
+	moved := c.seqs == nil || c.x != x || c.y != y || c.cols != cols || c.rows != rows || c.cellW != cellW || c.cellH != cellH
+	if moved {
+		c.x, c.y, c.cols, c.rows = x, y, cols, rows
+		c.cellW, c.cellH = cellW, cellH
+		c.seqs = make(map[string]string)
+	}
+	if seq, ok := c.seqs[path]; ok {
+		return seq
+	}
+	if len(c.seqs) >= giphyPreviewMaxFrames*2 {
+		c.seqs = make(map[string]string)
+	}
+	seq := kittyImageSequence(path, x, y, cols, rows)
+	c.seqs[path] = seq
+	return seq
 }
 
 // kittyImageSequence generates the escape sequence to draw a high-quality centered image using Kitty Graphics Protocol.

@@ -7,11 +7,15 @@ import (
 	"image"
 	"image/color"
 	"image/gif"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -93,14 +97,372 @@ func TestGiphyPreviewFollowsSelection(t *testing.T) {
 	if m.app.GiphyPreviewPath != "" {
 		t.Fatalf("stale preview applied: %q", m.app.GiphyPreviewPath)
 	}
-	m, _ = m.updateInternal(MsgGiphyPreview{Request: m.app.GiphyPreviewRequest, URL: two, Path: "new.gif"})
-	if m.app.GiphyPreviewPath != "new.gif" || m.app.GiphyPreviewLoading {
-		t.Fatalf("path=%q loading=%v", m.app.GiphyPreviewPath, m.app.GiphyPreviewLoading)
+	m, cmd = m.updateInternal(MsgGiphyPreview{Request: m.app.GiphyPreviewRequest, URL: two, Path: "new.gif"})
+	if m.app.GiphyPreviewPath != "new.gif" || m.app.GiphyPreviewLoading || cmd == nil {
+		t.Fatalf("path=%q loading=%v cmd=%v", m.app.GiphyPreviewPath, m.app.GiphyPreviewLoading, cmd != nil)
 	}
 
 	view := m.renderGiphyPopup(80, 24)
 	if strings.Contains(view, "Loading preview") {
 		t.Fatal("loaded preview still says it is loading")
+	}
+}
+
+func TestCompositeGIFFramesHonoursDisposal(t *testing.T) {
+	pal := color.Palette{
+		color.Transparent,
+		color.RGBA{R: 255, A: 255},
+		color.RGBA{B: 255, A: 255},
+		color.RGBA{G: 255, A: 255},
+	}
+	full := func(idx uint8) *image.Paletted {
+		p := image.NewPaletted(image.Rect(0, 0, 2, 1), pal)
+		p.SetColorIndex(0, 0, idx)
+		p.SetColorIndex(1, 0, idx)
+		return p
+	}
+	right := func(idx uint8) *image.Paletted {
+		p := image.NewPaletted(image.Rect(1, 0, 2, 1), pal)
+		p.SetColorIndex(1, 0, idx)
+		return p
+	}
+	g := &gif.GIF{
+		Image:           []*image.Paletted{full(1), right(2), right(3)},
+		Delay:           []int{5, 0, 8},
+		Disposal:        []byte{gif.DisposalNone, gif.DisposalPrevious, gif.DisposalNone},
+		Config:          image.Config{Width: 2, Height: 1, ColorModel: pal},
+		BackgroundIndex: 0,
+	}
+	frames := compositeGIFFrames(g)
+	if len(frames) != 3 {
+		t.Fatalf("frames = %d", len(frames))
+	}
+	if c := frames[0].RGBAAt(0, 0); c.R != 255 || c.B != 0 {
+		t.Fatalf("frame0 left = %+v", c)
+	}
+	if c := frames[1].RGBAAt(0, 0); c.R != 255 {
+		t.Fatalf("frame1 left = %+v", c)
+	}
+	if c := frames[1].RGBAAt(1, 0); c.B != 255 {
+		t.Fatalf("frame1 right = %+v", c)
+	}
+	if c := frames[2].RGBAAt(0, 0); c.R != 255 || c.G != 0 {
+		t.Fatalf("frame2 left = %+v", c)
+	}
+	if c := frames[2].RGBAAt(1, 0); c.G != 255 {
+		t.Fatalf("frame2 right = %+v", c)
+	}
+
+	cleared := &gif.GIF{
+		Image:           []*image.Paletted{full(1), right(2)},
+		Disposal:        []byte{gif.DisposalBackground, gif.DisposalNone},
+		Config:          image.Config{Width: 2, Height: 1, ColorModel: pal},
+		BackgroundIndex: 0,
+	}
+	frames = compositeGIFFrames(cleared)
+	if c := frames[1].RGBAAt(0, 0); c.A != 0 {
+		t.Fatalf("background disposal left = %+v", c)
+	}
+	if c := frames[1].RGBAAt(1, 0); c.B != 255 {
+		t.Fatalf("background disposal right = %+v", c)
+	}
+
+	delays := gifFrameDelays(g)
+	if delays[0] != 50*time.Millisecond || delays[1] != 100*time.Millisecond || delays[2] != 80*time.Millisecond {
+		t.Fatalf("delays = %v", delays)
+	}
+}
+
+func TestBuildGiphyAnimationFrames(t *testing.T) {
+	pal := color.Palette{color.Black, color.RGBA{R: 255, A: 255}, color.RGBA{B: 255, A: 255}}
+	f0 := image.NewPaletted(image.Rect(0, 0, 2, 2), pal)
+	f1 := image.NewPaletted(image.Rect(0, 0, 2, 2), pal)
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 2; x++ {
+			f0.SetColorIndex(x, y, 1)
+			f1.SetColorIndex(x, y, 2)
+		}
+	}
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, &gif.GIF{
+		Image:  []*image.Paletted{f0, f1},
+		Delay:  []int{4, 5},
+		Config: image.Config{Width: 2, Height: 2, ColorModel: pal},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "frames")
+	frames, err := buildGiphyAnimationFrames(dir, buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frames) != 2 || frames[0].Delay != 40*time.Millisecond || frames[1].Delay != 50*time.Millisecond {
+		t.Fatalf("frames = %+v", frames)
+	}
+	f, err := os.Open(frames[1].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, _, err := image.Decode(f)
+	f.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, b, _ := img.At(0, 0).RGBA()
+	if b>>8 != 255 {
+		t.Fatalf("second frame pixel blue = %d", b>>8)
+	}
+	cached, ok := loadCachedGiphyFrames(dir)
+	if !ok || len(cached) != 2 || cached[0].Delay != frames[0].Delay {
+		t.Fatalf("cache ok=%v %+v", ok, cached)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "delays.txt"), []byte("nope\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := loadCachedGiphyFrames(dir); ok {
+		t.Fatal("corrupt cache was accepted")
+	}
+}
+
+func TestGiphyPreviewStepsThroughFrames(t *testing.T) {
+	app := &App{
+		Keys:        DefaultKeyMap(),
+		GiphyAPIKey: "secret",
+		Features:    FeatureFlags{FilePreviewInTerminal: true},
+	}
+	m := NewModel(app, "client", "user")
+	m.app.GiphyPopupMode = true
+	m.app.GiphyInputMode = false
+	one := "https://media.giphy.com/media/aaa/200.gif"
+	two := "https://media.giphy.com/media/bbb/200.gif"
+	m.app.GiphyResults = []GiphyGIF{{URL: one}, {URL: two}}
+	m.app.GiphyPreviewURL = one
+	m.app.GiphyPreviewPath = "still.gif"
+	req := m.app.GiphyPreviewRequest
+
+	m, cmd := m.updateInternal(MsgGiphyAnimation{
+		Request: req - 1,
+		URL:     one,
+		Frames: []giphyAnimFrame{
+			{Path: "old-a.png", Delay: 40 * time.Millisecond},
+			{Path: "old-b.png", Delay: 40 * time.Millisecond},
+		},
+	})
+	if len(m.app.GiphyPreviewFrames) != 0 || cmd != nil {
+		t.Fatal("stale animation was applied")
+	}
+
+	m, cmd = m.updateInternal(MsgGiphyAnimation{
+		Request: req,
+		URL:     one,
+		Frames:  []giphyAnimFrame{{Path: "only.png", Delay: 40 * time.Millisecond}},
+	})
+	if len(m.app.GiphyPreviewFrames) != 0 || cmd != nil || m.giphyPreviewImagePath() != "still.gif" {
+		t.Fatal("single frame replaced the still")
+	}
+
+	m, cmd = m.updateInternal(MsgGiphyAnimation{
+		Request: req,
+		URL:     one,
+		Frames: []giphyAnimFrame{
+			{Path: "a.png", Delay: 50 * time.Millisecond},
+			{Path: "b.png", Delay: 80 * time.Millisecond},
+		},
+	})
+	if cmd == nil || m.app.GiphyPreviewFrame != 0 || m.giphyPreviewImagePath() != "a.png" {
+		t.Fatalf("frame=%d path=%q cmd=%v", m.app.GiphyPreviewFrame, m.giphyPreviewImagePath(), cmd != nil)
+	}
+	m, cmd = m.updateInternal(MsgGiphyPreviewFrame{Request: req})
+	if m.giphyPreviewImagePath() != "b.png" || cmd == nil {
+		t.Fatalf("path=%q cmd=%v", m.giphyPreviewImagePath(), cmd != nil)
+	}
+	m, cmd = m.updateInternal(MsgGiphyPreviewFrame{Request: req})
+	if m.app.GiphyPreviewFrame != 0 || m.giphyPreviewImagePath() != "a.png" || cmd == nil {
+		t.Fatalf("wrap frame=%d path=%q", m.app.GiphyPreviewFrame, m.giphyPreviewImagePath())
+	}
+	m, _ = m.updateInternal(MsgGiphyPreviewFrame{Request: req - 1})
+	if m.app.GiphyPreviewFrame != 0 {
+		t.Fatal("stale tick advanced the frame")
+	}
+
+	m, _ = m.handleGiphyKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if len(m.app.GiphyPreviewFrames) != 0 || m.app.GiphyPreviewPath != "" || m.app.GiphyPreviewURL != two {
+		t.Fatalf("after move url=%q path=%q frames=%d", m.app.GiphyPreviewURL, m.app.GiphyPreviewPath, len(m.app.GiphyPreviewFrames))
+	}
+}
+
+func TestCachedKittySequenceKeepsFrames(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string, c color.RGBA) string {
+		path := filepath.Join(dir, name)
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+		img.Set(0, 0, c)
+		if err := png.Encode(f, img); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	a := write("a.png", color.RGBA{R: 255, A: 255})
+	b := write("b.png", color.RGBA{B: 255, A: 255})
+	m := NewModel(&App{}, "client", "user")
+	first := m.cachedKittySequence(a, 1, 2, 10, 8)
+	if first == "" {
+		t.Fatal("first frame did not encode")
+	}
+	if err := os.WriteFile(a, []byte("nope"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.cachedKittySequence(a, 1, 2, 10, 8); got != first {
+		t.Fatal("cached frame was encoded again")
+	}
+	second := m.cachedKittySequence(b, 1, 2, 10, 8)
+	if second == "" || second == first {
+		t.Fatal("second frame was not encoded")
+	}
+	if got := m.cachedKittySequence(a, 1, 2, 10, 8); got != first {
+		t.Fatal("first frame was dropped")
+	}
+	if got := m.cachedKittySequence(a, 4, 2, 10, 8); got != "" {
+		t.Fatal("moved placement reused a corrupt file")
+	}
+}
+
+func twoFrameGIF(t *testing.T) []byte {
+	t.Helper()
+	pal := color.Palette{color.Black, color.RGBA{R: 255, A: 255}, color.RGBA{B: 255, A: 255}}
+	f0 := image.NewPaletted(image.Rect(0, 0, 2, 2), pal)
+	f1 := image.NewPaletted(image.Rect(0, 0, 2, 2), pal)
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 2; x++ {
+			f0.SetColorIndex(x, y, 1)
+			f1.SetColorIndex(x, y, 2)
+		}
+	}
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, &gif.GIF{
+		Image:  []*image.Paletted{f0, f1},
+		Delay:  []int{4, 5},
+		Config: image.Config{Width: 2, Height: 2, ColorModel: pal},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestEnsureAttachmentGIF(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	gifPath := filepath.Join(t.TempDir(), "anim.gif")
+	if err := os.WriteFile(gifPath, twoFrameGIF(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frames, err := ensureAttachmentGIF(gifPath)
+	if err != nil || len(frames) != 2 || frames[0].Delay != 40*time.Millisecond {
+		t.Fatalf("frames=%d err=%v", len(frames), err)
+	}
+	again, err := ensureAttachmentGIF(gifPath)
+	if err != nil || len(again) != 2 || again[0].Path != frames[0].Path {
+		t.Fatalf("cache frames=%d err=%v", len(again), err)
+	}
+
+	pngPath := filepath.Join(t.TempDir(), "still.png")
+	f, err := os.Create(pngPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	got, err := ensureAttachmentGIF(pngPath)
+	if err != nil || got != nil {
+		t.Fatalf("png frames=%v err=%v", got, err)
+	}
+
+	bigPath := filepath.Join(t.TempDir(), "big.gif")
+	big, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := big.Write([]byte("GIF89a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := big.Truncate(attachmentGIFMaxBytes + 1); err != nil {
+		t.Fatal(err)
+	}
+	big.Close()
+	got, err = ensureAttachmentGIF(bigPath)
+	if err != nil || got != nil {
+		t.Fatalf("oversized frames=%v err=%v", got, err)
+	}
+}
+
+func TestMessagePreviewAnimatesGIF(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	gifType := "image/gif"
+	url1 := "https://graph.example/a.gif"
+	url2 := "https://graph.example/b.gif"
+	name1 := "a.gif"
+	name2 := "b.gif"
+	app := &App{
+		Keys:     DefaultKeyMap(),
+		Features: FeatureFlags{FilePreviewInTerminal: true},
+	}
+	m := NewModel(app, "client", "user")
+	m.app.MessagePopupMode = true
+	m.app.AttachmentCursorMode = true
+	m.app.Messages = []Message{{
+		Attachments: []MessageAttachment{
+			{ID: "1", Name: &name1, ContentType: &gifType, ContentURL: &url1},
+			{ID: "2", Name: &name2, ContentType: &gifType, ContentURL: &url2},
+		},
+	}}
+	cachePath, ok := m.selectedAttachmentCachePath()
+	if !ok {
+		t.Fatal("no cache path")
+	}
+	if err := os.WriteFile(cachePath, twoFrameGIF(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m, _ = m.updateInternal(MsgPreviewDownloaded{DestPath: cachePath + ".other"})
+	if m.app.AttachmentGIFPath != "" {
+		t.Fatal("unrelated download started playback")
+	}
+	m, cmd := m.updateInternal(MsgPreviewDownloaded{DestPath: cachePath})
+	if cmd == nil || m.app.AttachmentGIFPath != cachePath {
+		t.Fatalf("path=%q cmd=%v", m.app.AttachmentGIFPath, cmd != nil)
+	}
+	loaded, ok := cmd().(MsgAttachmentGIF)
+	if !ok || loaded.Request != m.app.AttachmentGIFRequest || len(loaded.Frames) != 2 {
+		t.Fatalf("loaded=%+v ok=%v", loaded, ok)
+	}
+	m, _ = m.updateInternal(MsgAttachmentGIF{Request: loaded.Request - 1, Path: cachePath, Frames: loaded.Frames})
+	if len(m.app.AttachmentGIFFrames) != 0 {
+		t.Fatal("stale frames applied")
+	}
+	m, cmd = m.updateInternal(loaded)
+	if cmd == nil || m.attachmentPreviewImagePath(cachePath) != loaded.Frames[0].Path {
+		t.Fatalf("showing %q", m.attachmentPreviewImagePath(cachePath))
+	}
+	m, cmd = m.updateInternal(MsgAttachmentGIFFrame{Request: loaded.Request})
+	if m.app.AttachmentGIFFrame != 1 || cmd == nil {
+		t.Fatalf("frame=%d cmd=%v", m.app.AttachmentGIFFrame, cmd != nil)
+	}
+	m, _ = m.updateInternal(MsgAttachmentGIFFrame{Request: loaded.Request - 1})
+	if m.app.AttachmentGIFFrame != 1 {
+		t.Fatal("stale tick advanced the frame")
+	}
+
+	m, _ = m.handleMessagePopupKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if len(m.app.AttachmentGIFFrames) != 0 || m.app.AttachmentGIFPath != "" || m.app.AttachmentSelectedIndex != 1 {
+		t.Fatalf("after move index=%d path=%q frames=%d", m.app.AttachmentSelectedIndex, m.app.AttachmentGIFPath, len(m.app.AttachmentGIFFrames))
 	}
 }
 

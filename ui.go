@@ -392,6 +392,10 @@ type Model struct {
 	// would otherwise re-render the whole UI ten times a second while idle.
 	// The cache is shared via pointer because View() has a value receiver.
 	viewCache *viewCache
+
+	// kittySeq remembers the last encoded image placement. View() has a value
+	// receiver, so this is a pointer shared with the model Update returns.
+	kittySeq *kittySeqCache
 }
 
 // viewCache memoizes the rendered UI between Update calls that cannot have
@@ -489,6 +493,7 @@ func NewModel(app *App, clientID, userID string) Model {
 		lastWrittenMessages:  -1,
 		lastWrittenReactions: -1,
 		viewCache:            &viewCache{dirty: true},
+		kittySeq:             &kittySeqCache{},
 	}
 	m.syncFilePickerKeys()
 	m.app.MessagesConversationID = m.activeConversationID()
@@ -1574,7 +1579,35 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 	case MsgPreviewDownloaded:
 		if msg.Err != nil {
 			m.app.SetStatus("Preview error: "+msg.Err.Error(), 3*time.Second)
+			return m, nil
 		}
+		path, ok := m.selectedAttachmentCachePath()
+		if !m.app.MessagePopupMode || !ok || path != msg.DestPath {
+			return m, nil
+		}
+		return m.startAttachmentGIF(path)
+
+	case MsgAttachmentGIF:
+		if !m.app.MessagePopupMode || !m.app.AttachmentCursorMode || msg.Request != m.app.AttachmentGIFRequest || msg.Path != m.app.AttachmentGIFPath {
+			return m, nil
+		}
+		if len(msg.Frames) < 2 {
+			return m, nil
+		}
+		m.app.AttachmentGIFFrames = msg.Frames
+		m.app.AttachmentGIFFrame = 0
+		return m, attachmentGIFFrameCmd(msg.Request, msg.Frames[0].Delay)
+
+	case MsgAttachmentGIFFrame:
+		if !m.app.MessagePopupMode || !m.app.AttachmentCursorMode || msg.Request != m.app.AttachmentGIFRequest {
+			return m, nil
+		}
+		n := len(m.app.AttachmentGIFFrames)
+		if n < 2 {
+			return m, nil
+		}
+		m.app.AttachmentGIFFrame = (m.app.AttachmentGIFFrame + 1) % n
+		return m, attachmentGIFFrameCmd(msg.Request, m.app.AttachmentGIFFrames[m.app.AttachmentGIFFrame].Delay)
 
 	// ── Teams channels loaded ───────────────────────────────────
 	case MsgTeamsChannelsLoaded:
@@ -1774,7 +1807,31 @@ func (m Model) updateInternal(msg tea.Msg) (Model, tea.Cmd) {
 		}
 		m.app.GiphyPreviewPath = msg.Path
 		m.app.GiphyPreviewError = ""
-		return m, nil
+		m.app.GiphyPreviewFrames = nil
+		m.app.GiphyPreviewFrame = 0
+		return m, prepareGiphyAnimationCmd(msg.URL, msg.Request)
+
+	case MsgGiphyAnimation:
+		if !m.app.GiphyPopupMode || msg.Request != m.app.GiphyPreviewRequest || msg.URL != m.app.GiphyPreviewURL {
+			return m, nil
+		}
+		if len(msg.Frames) < 2 {
+			return m, nil
+		}
+		m.app.GiphyPreviewFrames = msg.Frames
+		m.app.GiphyPreviewFrame = 0
+		return m, giphyPreviewFrameCmd(msg.Request, msg.Frames[0].Delay)
+
+	case MsgGiphyPreviewFrame:
+		if !m.app.GiphyPopupMode || msg.Request != m.app.GiphyPreviewRequest {
+			return m, nil
+		}
+		n := len(m.app.GiphyPreviewFrames)
+		if n < 2 {
+			return m, nil
+		}
+		m.app.GiphyPreviewFrame = (m.app.GiphyPreviewFrame + 1) % n
+		return m, giphyPreviewFrameCmd(msg.Request, m.app.GiphyPreviewFrames[m.app.GiphyPreviewFrame].Delay)
 
 	// ── Keyboard input ────────────────────────────────────────────────────
 	case tea.KeyMsg:
@@ -2535,6 +2592,7 @@ func (m Model) handleMessagePopupKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 	switch {
 	case pressed(msg, k.Close):
 		var cmd tea.Cmd
+		m.app.resetAttachmentGIF()
 		if m.app.AttachmentCursorMode {
 			m.app.AttachmentCursorMode = false
 			cmd = clearKittyImagesCmd()
@@ -2568,6 +2626,7 @@ func (m Model) handleMessagePopupKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 		m.app.MessagePopupMode = false
 		m.app.AttachmentCursorMode = false
 		m.app.SetMessagePopupStatus("", 0)
+		m.app.resetAttachmentGIF()
 		return m, clearKittyImagesCmd()
 
 	case pressed(msg, k.Download):
@@ -2585,6 +2644,7 @@ func (m Model) handleMessagePopupKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 				if m.app.AttachmentCursorMode {
 					cmd = m.checkAndTriggerPreviewDownload()
 				} else {
+					m.app.resetAttachmentGIF()
 					cmd = clearKittyImagesCmd()
 				}
 			}
@@ -2605,6 +2665,7 @@ func (m Model) handleMessagePopupKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 			m.app.MessageSelectedIndex--
 			m.app.MessagePopupScrollOffset = 0
 			m.app.AttachmentSelectedIndex = 0
+			m.app.resetAttachmentGIF()
 			return m, clearKittyImagesCmd()
 		}
 
@@ -2619,11 +2680,13 @@ func (m Model) handleMessagePopupKey(msg tea.KeyMsg) (Model, tea.Cmd) {
 			m.app.MessageSelectedIndex++
 			m.app.MessagePopupScrollOffset = 0
 			m.app.AttachmentSelectedIndex = 0
+			m.app.resetAttachmentGIF()
 			return m, clearKittyImagesCmd()
 		} else if m.app.NextLink != "" && !m.app.LoadingMessages {
 			// Already at the oldest loaded message — fetch the next page.
 			m.app.SetLoadingMessages(true)
 			m.app.MessagePopupScrollOffset = 0
+			m.app.resetAttachmentGIF()
 			return m, tea.Batch(
 				loadMoreMessagesCmd(m.clientID, m.app.NextLink, m.activeConversationID(), false),
 				clearKittyImagesCmd(),
@@ -3419,27 +3482,33 @@ func (m Model) renderView() string {
 								imgW := previewW - 2
 								imgH := (innerH - 1) - 2 // targetH - 2
 
-								// Clear all, then draw image
-								kittySeq = "\x1b_Ga=d,d=a\x1b\\" + kittyImageSequence(cp, imgX, imgY, imgW, imgH)
+								drawPath := m.attachmentPreviewImagePath(cp)
+								if seq := m.cachedKittySequence(drawPath, imgX, imgY, imgW, imgH); seq != "" {
+									kittySeq = "\x1b_Ga=d,d=a\x1b\\" + seq
+								}
 							}
 						}
 					}
 				}
 			}
 		}
-	} else if m.app.GiphyPopupMode && m.app.Features.FilePreviewInTerminal && m.app.GiphyPreviewPath != "" {
-		if st, err := os.Stat(m.app.GiphyPreviewPath); err == nil && st.Size() > 0 {
-			popupW, popupH := giphyPopupSize(m.width, m.height)
-			if ix, iy, iw, ih, ok := giphyPreviewImageBox(popupW, popupH); ok {
-				originX := (m.width - (popupW + 2)) / 2
-				originY := (m.height - (popupH + 2)) / 2
-				if originX < 0 {
-					originX = 0
+	} else if m.app.GiphyPopupMode && m.app.Features.FilePreviewInTerminal {
+		if path := m.giphyPreviewImagePath(); path != "" {
+			if st, err := os.Stat(path); err == nil && st.Size() > 0 {
+				popupW, popupH := giphyPopupSize(m.width, m.height)
+				if ix, iy, iw, ih, ok := giphyPreviewImageBox(popupW, popupH); ok {
+					originX := (m.width - (popupW + 2)) / 2
+					originY := (m.height - (popupH + 2)) / 2
+					if originX < 0 {
+						originX = 0
+					}
+					if originY < 0 {
+						originY = 0
+					}
+					if seq := m.cachedKittySequence(path, originX+ix, originY+iy, iw, ih); seq != "" {
+						kittySeq = "\x1b_Ga=d,d=a\x1b\\" + seq
+					}
 				}
-				if originY < 0 {
-					originY = 0
-				}
-				kittySeq = "\x1b_Ga=d,d=a\x1b\\" + kittyImageSequence(m.app.GiphyPreviewPath, originX+ix, originY+iy, iw, ih)
 			}
 		}
 	}
@@ -7460,18 +7529,19 @@ func (m Model) checkAndTriggerPreviewDownload() tea.Cmd {
 	if m.app.AttachmentSelectedIndex < 0 || m.app.AttachmentSelectedIndex >= len(vAtts) {
 		return nil
 	}
-	att := vAtts[m.app.AttachmentSelectedIndex]
-	if !isImageAttachment(att) {
-		// Not an image, clear any displayed preview
-		return clearKittyImagesCmd()
-	}
-	if att.ContentURL == nil || *att.ContentURL == "" {
+	cachePath, ok := m.selectedAttachmentCachePath()
+	if !ok {
+		m.app.resetAttachmentGIF()
+		if m.app.MessageSelectedIndex >= 0 && m.app.MessageSelectedIndex < len(m.app.Messages) {
+			vAtts := viewableAttachments(m.app.Messages[m.app.MessageSelectedIndex])
+			if m.app.AttachmentSelectedIndex >= 0 && m.app.AttachmentSelectedIndex < len(vAtts) && !isImageAttachment(vAtts[m.app.AttachmentSelectedIndex]) {
+				return clearKittyImagesCmd()
+			}
+		}
 		return nil
 	}
-
-	cachePath, err := getAttachmentCachePath(att)
-	if err != nil {
-		return nil
+	if cachePath != m.app.AttachmentGIFPath {
+		m.app.resetAttachmentGIF()
 	}
 
 	// Check if already downloaded
@@ -7483,6 +7553,7 @@ func (m Model) checkAndTriggerPreviewDownload() tea.Cmd {
 	}
 
 	// Download in background
+	att := vAtts[m.app.AttachmentSelectedIndex]
 	return downloadPreviewCmd(m.clientID, *att.ContentURL, cachePath)
 }
 

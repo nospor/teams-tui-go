@@ -177,6 +177,11 @@ type App struct {
 	// ── Attachment cursor in message view popup (Feature: file_preview_enabled) ──
 	AttachmentSelectedIndex int
 	AttachmentCursorMode    bool // true when navigating attachments inside the v popup
+	// Attachment GIF playback. Path is the cached download; frames replace it once composited.
+	AttachmentGIFPath    string
+	AttachmentGIFFrames  []giphyAnimFrame
+	AttachmentGIFFrame   int
+	AttachmentGIFRequest int
 
 	// ── Teams channels data (Feature: teams_channels_enabled) ───────────
 	TeamsData             []TeamWithChannels // cached joined teams + channels; populated at startup
@@ -250,12 +255,15 @@ type App struct {
 	GiphyDownloading   bool
 	GiphyError         string
 	GiphyRequest       int
-	// Preview of the selected result. Path is a cached still frame.
+	// Preview of the selected result. Path is a cached still frame shown
+	// immediately. Frames, once loaded, are the composited GIF and replace it.
 	GiphyPreviewURL     string
 	GiphyPreviewPath    string
 	GiphyPreviewError   string
 	GiphyPreviewLoading bool
 	GiphyPreviewRequest int
+	GiphyPreviewFrames  []giphyAnimFrame
+	GiphyPreviewFrame   int
 	// SkipGiphyInputUpdate drops the key that opened or refocused the search field.
 	SkipGiphyInputUpdate bool
 
@@ -351,6 +359,7 @@ func (a *App) ActivateConversation(id string) {
 	a.ReactionMode, a.DeleteConfirmMode = false, false
 	a.AttachmentCursorMode = false
 	a.AttachmentSelectedIndex = 0
+	a.resetAttachmentGIF()
 	a.UrlSelectionMode = false
 	a.UrlsInMessage = nil
 	a.SearchPopupMode, a.SearchLoadingMessages = false, false

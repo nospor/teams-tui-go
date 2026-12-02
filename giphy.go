@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	stdhtml "html"
+	"image"
+	"image/color"
+	"image/draw"
 	"image/gif"
 	"image/png"
 	"io"
@@ -22,6 +25,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/nfnt/resize"
 )
 
 const (
@@ -443,6 +447,332 @@ func downloadGiphyPreviewCmd(mediaURL string, request int) tea.Cmd {
 	}
 }
 
+const (
+	// giphyPreviewMaxEdge caps composited frames so resampling stays off the UI thread.
+	giphyPreviewMaxEdge = 480
+	// giphyPreviewMaxFrames bounds a pathological GIF. The preview loops these frames.
+	giphyPreviewMaxFrames = 180
+)
+
+// giphyAnimFrame is one full canvas of the animated GIF, written as a PNG.
+type giphyAnimFrame struct {
+	Path  string
+	Delay time.Duration
+}
+
+// MsgGiphyAnimation carries composited frames for the selected GIF.
+// An empty Frames slice leaves the still frame on screen.
+type MsgGiphyAnimation struct {
+	Request int
+	URL     string
+	Frames  []giphyAnimFrame
+}
+
+// MsgGiphyPreviewFrame advances the on-screen preview by one composited frame.
+type MsgGiphyPreviewFrame struct {
+	Request int
+}
+
+// gifFrameDelay converts a GIF centisecond delay. Values below 2 centiseconds
+// are raised to 100ms, matching how browsers play those frames.
+func gifFrameDelay(centiseconds int) time.Duration {
+	if centiseconds < 2 {
+		centiseconds = 10
+	}
+	return time.Duration(centiseconds) * 10 * time.Millisecond
+}
+
+func gifFrameDelays(g *gif.GIF) []time.Duration {
+	if g == nil {
+		return nil
+	}
+	n := len(g.Image)
+	if n > giphyPreviewMaxFrames {
+		n = giphyPreviewMaxFrames
+	}
+	out := make([]time.Duration, n)
+	for i := 0; i < n; i++ {
+		cs := 0
+		if i < len(g.Delay) {
+			cs = g.Delay[i]
+		}
+		out[i] = gifFrameDelay(cs)
+	}
+	return out
+}
+
+func cloneRGBA(src *image.RGBA) *image.RGBA {
+	if src == nil {
+		return nil
+	}
+	dst := image.NewRGBA(src.Bounds())
+	copy(dst.Pix, src.Pix)
+	return dst
+}
+
+func fillRect(dst *image.RGBA, r image.Rectangle, c color.Color) {
+	if dst == nil {
+		return
+	}
+	r = r.Intersect(dst.Bounds())
+	if r.Empty() {
+		return
+	}
+	draw.Draw(dst, r, image.NewUniform(c), image.Point{}, draw.Src)
+}
+
+func gifBackgroundColor(g *gif.GIF, frame *image.Paletted) color.Color {
+	if g == nil {
+		return color.Transparent
+	}
+	if p, ok := g.Config.ColorModel.(color.Palette); ok && int(g.BackgroundIndex) < len(p) {
+		return p[g.BackgroundIndex]
+	}
+	if frame != nil && int(g.BackgroundIndex) < len(frame.Palette) {
+		return frame.Palette[g.BackgroundIndex]
+	}
+	return color.Transparent
+}
+
+func shrinkRGBA(src *image.RGBA) *image.RGBA {
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= giphyPreviewMaxEdge && h <= giphyPreviewMaxEdge {
+		return src
+	}
+	long := w
+	if h > long {
+		long = h
+	}
+	scale := float64(giphyPreviewMaxEdge) / float64(long)
+	nw := int(float64(w)*scale + 0.5)
+	nh := int(float64(h)*scale + 0.5)
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	resized := resize.Resize(uint(nw), uint(nh), src, resize.Lanczos3)
+	if rgba, ok := resized.(*image.RGBA); ok {
+		return rgba
+	}
+	out := image.NewRGBA(resized.Bounds())
+	draw.Draw(out, out.Bounds(), resized, resized.Bounds().Min, draw.Src)
+	return out
+}
+
+// compositeGIFFrames draws each frame onto a full canvas, honouring disposal,
+// and returns one complete image per frame.
+func compositeGIFFrames(g *gif.GIF) []*image.RGBA {
+	if g == nil || len(g.Image) == 0 {
+		return nil
+	}
+	width, height := g.Config.Width, g.Config.Height
+	if width <= 0 || height <= 0 {
+		width, height = g.Image[0].Bounds().Dx(), g.Image[0].Bounds().Dy()
+	}
+	for _, fr := range g.Image {
+		if fr == nil {
+			continue
+		}
+		b := fr.Bounds()
+		if b.Max.X > width {
+			width = b.Max.X
+		}
+		if b.Max.Y > height {
+			height = b.Max.Y
+		}
+	}
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	n := len(g.Image)
+	if n > giphyPreviewMaxFrames {
+		n = giphyPreviewMaxFrames
+	}
+	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+	frames := make([]*image.RGBA, 0, n)
+	for i := 0; i < n; i++ {
+		src := g.Image[i]
+		disposal := byte(0)
+		if i < len(g.Disposal) {
+			disposal = g.Disposal[i]
+		}
+		var backup *image.RGBA
+		if disposal == gif.DisposalPrevious {
+			backup = cloneRGBA(canvas)
+		}
+		if src != nil {
+			draw.Draw(canvas, src.Bounds(), src, src.Bounds().Min, draw.Over)
+		}
+		frames = append(frames, shrinkRGBA(cloneRGBA(canvas)))
+		switch disposal {
+		case gif.DisposalBackground:
+			if src != nil {
+				fillRect(canvas, src.Bounds(), gifBackgroundColor(g, src))
+			}
+		case gif.DisposalPrevious:
+			if backup != nil {
+				canvas = backup
+			}
+		}
+	}
+	return frames
+}
+
+func giphyAnimationDir(mediaURL string) (string, error) {
+	dir, err := GetCacheDir()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte("anim:" + mediaURL))
+	return filepath.Join(dir, "giphy-previews", hex.EncodeToString(sum[:])), nil
+}
+
+func loadCachedGiphyFrames(dir string) ([]giphyAnimFrame, bool) {
+	data, err := os.ReadFile(filepath.Join(dir, "delays.txt"))
+	if err != nil {
+		return nil, false
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) < 2 {
+		return nil, false
+	}
+	frames := make([]giphyAnimFrame, 0, len(lines))
+	for i, line := range lines {
+		ms, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil || ms <= 0 {
+			return nil, false
+		}
+		path := filepath.Join(dir, fmt.Sprintf("%03d.png", i))
+		st, err := os.Stat(path)
+		if err != nil || st.Size() == 0 {
+			return nil, false
+		}
+		frames = append(frames, giphyAnimFrame{Path: path, Delay: time.Duration(ms) * time.Millisecond})
+	}
+	return frames, true
+}
+
+// buildGiphyAnimationFrames composites a GIF and writes one PNG per frame.
+// A single-frame GIF returns no frames so the caller keeps the still.
+func buildGiphyAnimationFrames(dir string, data []byte) ([]giphyAnimFrame, error) {
+	g, err := gif.DecodeAll(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	images := compositeGIFFrames(g)
+	if len(images) < 2 {
+		return nil, nil
+	}
+	delays := gifFrameDelays(g)
+	parent := filepath.Dir(dir)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return nil, err
+	}
+	tmp, err := os.MkdirTemp(parent, ".anim-")
+	if err != nil {
+		return nil, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.RemoveAll(tmp)
+		}
+	}()
+	delayLines := make([]string, 0, len(images))
+	frames := make([]giphyAnimFrame, 0, len(images))
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	for i, img := range images {
+		name := fmt.Sprintf("%03d.png", i)
+		f, err := os.OpenFile(filepath.Join(tmp, name), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		err = enc.Encode(f, img)
+		closeErr := f.Close()
+		if err != nil {
+			return nil, err
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		d := 100 * time.Millisecond
+		if i < len(delays) {
+			d = delays[i]
+		}
+		delayLines = append(delayLines, strconv.Itoa(int(d/time.Millisecond)))
+		frames = append(frames, giphyAnimFrame{Path: filepath.Join(dir, name), Delay: d})
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "delays.txt"), []byte(strings.Join(delayLines, "\n")+"\n"), 0o600); err != nil {
+		return nil, err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		return nil, err
+	}
+	cleanup = false
+	return frames, nil
+}
+
+func ensureGiphyAnimation(mediaURL string) ([]giphyAnimFrame, error) {
+	dir, err := giphyAnimationDir(mediaURL)
+	if err != nil {
+		return nil, err
+	}
+	if frames, ok := loadCachedGiphyFrames(dir); ok {
+		return frames, nil
+	}
+	data, err := DownloadGiphyGIF(mediaURL)
+	if err != nil {
+		return nil, err
+	}
+	return buildGiphyAnimationFrames(dir, data)
+}
+
+func prepareGiphyAnimationCmd(mediaURL string, request int) tea.Cmd {
+	return func() tea.Msg {
+		frames, err := ensureGiphyAnimation(mediaURL)
+		if err != nil || len(frames) < 2 {
+			return MsgGiphyAnimation{Request: request, URL: mediaURL}
+		}
+		return MsgGiphyAnimation{Request: request, URL: mediaURL, Frames: frames}
+	}
+}
+
+func giphyPreviewFrameCmd(request int, delay time.Duration) tea.Cmd {
+	if delay < time.Millisecond {
+		delay = 100 * time.Millisecond
+	}
+	return tea.Tick(delay, func(time.Time) tea.Msg {
+		return MsgGiphyPreviewFrame{Request: request}
+	})
+}
+
+// giphyPreviewImagePath is the file drawn in the preview pane: the current
+// composited frame, or the still until those frames arrive.
+func (m Model) giphyPreviewImagePath() string {
+	if m.app == nil {
+		return ""
+	}
+	if frames := m.app.GiphyPreviewFrames; len(frames) > 0 {
+		i := m.app.GiphyPreviewFrame
+		if i < 0 || i >= len(frames) {
+			i = 0
+		}
+		if frames[i].Path != "" {
+			return frames[i].Path
+		}
+	}
+	return m.app.GiphyPreviewPath
+}
+
 func searchGiphyCmd(apiKey, query string, request int) tea.Cmd {
 	return func() tea.Msg {
 		results, err := SearchGiphy(apiKey, query)
@@ -496,6 +826,8 @@ func (m Model) resetGiphyPreview() {
 	m.app.GiphyPreviewPath = ""
 	m.app.GiphyPreviewError = ""
 	m.app.GiphyPreviewLoading = false
+	m.app.GiphyPreviewFrames = nil
+	m.app.GiphyPreviewFrame = 0
 	m.app.GiphyPreviewRequest++
 }
 
@@ -519,6 +851,8 @@ func (m Model) loadGiphyPreview() (Model, tea.Cmd) {
 	m.app.GiphyPreviewPath = ""
 	m.app.GiphyPreviewError = ""
 	m.app.GiphyPreviewLoading = true
+	m.app.GiphyPreviewFrames = nil
+	m.app.GiphyPreviewFrame = 0
 	m.app.GiphyPreviewRequest++
 	return m, tea.Batch(
 		downloadGiphyPreviewCmd(gif.URL, m.app.GiphyPreviewRequest),
