@@ -86,6 +86,19 @@ func TestFormatKeysUsesResolvedBindings(t *testing.T) {
 	}
 }
 
+func TestFormatPrimaryKeyUsesFirstBinding(t *testing.T) {
+	km := DefaultKeyMap()
+	if got := formatPrimaryKey(km.Compose.Newline); got != "Alt+Enter" {
+		t.Fatalf("newline = %q", got)
+	}
+	if got := formatPrimaryKey(km.Compose.PasteImage); got != "Ctrl+V" {
+		t.Fatalf("paste = %q", got)
+	}
+	if got := formatPrimaryKey(key.NewBinding()); got != "—" {
+		t.Fatalf("empty = %q", got)
+	}
+}
+
 func TestResolveKeyMapChatActionsOverlay(t *testing.T) {
 	km, warns := ResolveKeyMap([]byte(`{
 		"normal": {"actions": ["A"]},

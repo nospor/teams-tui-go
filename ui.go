@@ -3687,18 +3687,19 @@ func (m Model) renderRightPanel(w, h int) string {
 			FormatKeys(men.Cancel, "/"),
 		)
 	} else {
-		hintText = fmt.Sprintf("Type your message (%s: send, %s: new line, %s: cancel, @: mention, paste IMAGE",
-			FormatKeys(ck.Send, "/"),
-			FormatKeys(ck.Newline, "/"),
-			FormatKeys(ck.Cancel, "/"),
+		hintText = fmt.Sprintf("%s: send, %s: line, %s: cancel, @: mention, %s: image",
+			formatPrimaryKey(ck.Send),
+			formatPrimaryKey(ck.Newline),
+			formatPrimaryKey(ck.Cancel),
+			formatPrimaryKey(ck.PasteImage),
 		)
 		if m.app.Features.FileUpload {
-			hintText += fmt.Sprintf(", %s: attach file", FormatKeys(ck.Attach, "/"))
+			hintText += fmt.Sprintf(", %s: file", formatPrimaryKey(ck.Attach))
 		}
 		if strings.TrimSpace(m.app.GiphyAPIKey) != "" {
-			hintText += fmt.Sprintf(", %s: GIF", FormatKeys(ck.Gif, "/"))
+			hintText += fmt.Sprintf(", %s: GIF", formatPrimaryKey(ck.Gif))
 		}
-		hintText += fmt.Sprintf(", %s: open external editor)", FormatKeys(ck.Editor, "/"))
+		hintText += fmt.Sprintf(", %s: editor", formatPrimaryKey(ck.Editor))
 	}
 
 	hintLine := dimLine(hintText, w)

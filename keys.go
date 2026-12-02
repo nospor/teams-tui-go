@@ -915,6 +915,16 @@ func FormatKeys(b key.Binding, sep string) string {
 	return strings.Join(labels, sep)
 }
 
+// formatPrimaryKey renders the first key of a binding. Compact bars use this
+// when several chords do the same thing; the help popup still lists them all.
+func formatPrimaryKey(b key.Binding) string {
+	keys := b.Keys()
+	if len(keys) == 0 {
+		return "—"
+	}
+	return keyLabel(keys[0])
+}
+
 // slashKeys joins every key of the given bindings with slashes, for compact
 // status titles such as "j/↓/k/↑".
 func slashKeys(binds ...key.Binding) string {
