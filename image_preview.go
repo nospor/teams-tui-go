@@ -257,6 +257,41 @@ func (m Model) cachedKittySequence(path string, x, y, cols, rows int) string {
 	return seq
 }
 
+// previewPixelSize fits an image inside maxW×maxH, shrinking only.
+// An image already smaller than the box keeps its pixel size.
+func previewPixelSize(origW, origH, maxW, maxH int) (int, int) {
+	if origW < 1 {
+		origW = 1
+	}
+	if origH < 1 {
+		origH = 1
+	}
+	if maxW < 1 {
+		maxW = 1
+	}
+	if maxH < 1 {
+		maxH = 1
+	}
+	scaleX := float64(maxW) / float64(origW)
+	scaleY := float64(maxH) / float64(origH)
+	scale := scaleX
+	if scaleY < scale {
+		scale = scaleY
+	}
+	if scale > 1 {
+		scale = 1
+	}
+	newW := int(float64(origW) * scale)
+	newH := int(float64(origH) * scale)
+	if newW < 1 {
+		newW = 1
+	}
+	if newH < 1 {
+		newH = 1
+	}
+	return newW, newH
+}
+
 // kittyImageSequence generates the escape sequence to draw a high-quality centered image using Kitty Graphics Protocol.
 func kittyImageSequence(filePath string, x, y, cols, rows int) string {
 	file, err := os.Open(filePath)
@@ -280,22 +315,8 @@ func kittyImageSequence(filePath string, x, y, cols, rows int) string {
 	maxPixelW := cols * cellW
 	maxPixelH := rows * cellH
 
-	// 3. Scale original dimensions to fit within maximum pixel bounds
-	scaleX := float64(maxPixelW) / float64(origW)
-	scaleY := float64(maxPixelH) / float64(origH)
-	scale := scaleX
-	if scaleY < scale {
-		scale = scaleY
-	}
-
-	newPixelW := int(float64(origW) * scale)
-	newPixelH := int(float64(origH) * scale)
-	if newPixelW < 1 {
-		newPixelW = 1
-	}
-	if newPixelH < 1 {
-		newPixelH = 1
-	}
+	// 3. Shrink to the preview box. A smaller image keeps its pixel size.
+	newPixelW, newPixelH := previewPixelSize(origW, origH, maxPixelW, maxPixelH)
 
 	// 4. Calculate cell columns and rows occupied by the new pixel dimensions
 	c := int(float64(newPixelW)/float64(cellW) + 0.5)
@@ -319,8 +340,11 @@ func kittyImageSequence(filePath string, x, y, cols, rows int) string {
 	targetX := x + padX
 	targetY := y + padY
 
-	// 6. Resample the image client-side to the exact target pixels using high-quality Lanczos3
-	resizedImg := resize.Resize(uint(newPixelW), uint(newPixelH), img, resize.Lanczos3)
+	// 6. Resample only when the image has to shrink. A smaller image stays as decoded.
+	resizedImg := img
+	if newPixelW != origW || newPixelH != origH {
+		resizedImg = resize.Resize(uint(newPixelW), uint(newPixelH), img, resize.Lanczos3)
+	}
 
 	// 7. Encode as PNG
 	var buf bytes.Buffer
