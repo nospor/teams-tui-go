@@ -30,7 +30,7 @@ import (
 
 const (
 	giphyRating      = "pg-13"
-	giphyResultLimit = 20
+	giphyResultLimit = 50
 	giphyQueryMax    = 50
 	giphyMaxBytes    = 4 * 1024 * 1024
 )

@@ -513,11 +513,12 @@ func TestDownloadGiphyRejectsForeignURL(t *testing.T) {
 }
 
 func TestSearchGiphy(t *testing.T) {
-	var sawKey, sawQuery, sawRating bool
+	var sawKey, sawQuery, sawRating, sawLimit bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sawKey = r.URL.Query().Get("api_key") == "secret"
 		sawQuery = r.URL.Query().Get("q") == "fine"
 		sawRating = r.URL.Query().Get("rating") == "pg-13"
+		sawLimit = r.URL.Query().Get("limit") == strconv.Itoa(giphyResultLimit)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":[{"id":"abc","title":"fine","images":{"fixed_height":{"url":"https://media.giphy.com/media/abc/200.gif","size":"20"}}}],"meta":{"status":200,"msg":"OK"}}`))
 	}))
@@ -531,8 +532,8 @@ func TestSearchGiphy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sawKey || !sawQuery || !sawRating {
-		t.Fatalf("request key=%v query=%v rating=%v", sawKey, sawQuery, sawRating)
+	if !sawKey || !sawQuery || !sawRating || !sawLimit {
+		t.Fatalf("request key=%v query=%v rating=%v limit=%v", sawKey, sawQuery, sawRating, sawLimit)
 	}
 	if len(got) != 1 || got[0].Title != "fine" {
 		t.Fatalf("results = %+v", got)
